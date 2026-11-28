@@ -1,0 +1,578 @@
+name: Build Android APK Super OP (Gen 4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Build Job ID'
+        required: true
+        type: string
+      userId:
+        description: 'User ID'
+        required: true
+        type: string
+      payload:
+        description: 'JSON payload string'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+env:
+  GRADLE_OPTS: "-Dorg.gradle.daemon=false -Dorg.gradle.jvmargs=-Xmx3g"
+
+jobs:
+  build-android-op:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout runner repo (best effort)
+        uses: actions/checkout@v4
+        continue-on-error: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: false
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Parse payload & initialize self-healing workspace
+        id: init
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gen4_build/src_zip" "$RUNNER_TEMP/gen4_build/app_proj" "$RUNNER_TEMP/gen4_build/out"
+          cd "$RUNNER_TEMP/gen4_build"
+
+          node -e '
+            const fs = require("fs");
+            let parsed = {};
+            try {
+              parsed = JSON.parse(process.env.RAW_PAYLOAD || "{}");
+            } catch (_) {
+              parsed = {};
+            }
+
+            const jobId = String(process.env.JOB_ID || ("job-" + Date.now())).replace(/[^a-zA-Z0-9_-]/g, "_");
+            const userId = String(process.env.USER_ID || "anonymous");
+
+            const rawAppName = String(parsed.appName || "Gen4App").trim();
+            const safeAppName = rawAppName.replace(/[\r\n\t"]/g, " ").replace(/[<>]/g, "").trim().slice(0, 50) || "Gen4App";
+
+            const rawPkg = String(parsed.packageName || "").toLowerCase().replace(/[^a-z0-9._]/g, "");
+            const validPkg = /^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$/.test(rawPkg)
+              ? rawPkg
+              : ("com.gen4." + (safeAppName.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14) || "webapp"));
+
+            const versionName = String(parsed.versionName || "1.0.0").replace(/[^0-9a-zA-Z._-]/g, "").slice(0, 20) || "1.0.0";
+            const mode = String(parsed.mode || (parsed.zipAssetUrl ? "zip" : "url")).toLowerCase();
+
+            let targetUrl = String(parsed.url || "").trim();
+            if (targetUrl && !/^https?:\/\//i.test(targetUrl)) {
+              targetUrl = "https://" + targetUrl;
+            }
+
+            const zipAssetUrl = parsed.zipAssetUrl ? String(parsed.zipAssetUrl).trim() : "";
+
+            const meta = {
+              jobId,
+              userId,
+              appName: safeAppName,
+              packageName: validPkg,
+              versionName,
+              mode,
+              targetUrl,
+              zipAssetUrl
+            };
+
+            fs.writeFileSync("meta.json", JSON.stringify(meta, null, 2));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `job_id=${jobId}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `app_name=${safeAppName}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `package_name=${validPkg}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `version_name=${versionName}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `mode=${mode}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `target_url=${targetUrl}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `zip_asset_url=${zipAssetUrl}\n`);
+          '
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          USER_ID: ${{ inputs.userId }}
+          RAW_PAYLOAD: ${{ inputs.payload }}
+
+      - name: Download & extract ZIP asset with retry + fallback
+        id: zip_step
+        shell: bash
+        run: |
+          set -u
+          cd "$RUNNER_TEMP/gen4_build"
+          ZIP_URL="${{ steps.init.outputs.zip_asset_url }}"
+          EXTRACTED="false"
+
+          if [ -n "$ZIP_URL" ]; then
+            for attempt in 1 2 3; do
+              echo "[ZIP] Attempt $attempt downloading from $ZIP_URL"
+              rm -f project.zip
+              curl -fsSL --retry 2 --retry-delay 2 \
+                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                -H "Accept: application/octet-stream" \
+                "$ZIP_URL" -o project.zip && break
+              sleep 2
+            done
+
+            if [ -s "project.zip" ]; then
+              python3 -c '
+import zipfile, os
+src = "project.zip"
+dst = "src_zip"
+os.makedirs(dst, exist_ok=True)
+with zipfile.ZipFile(src, "r") as zf:
+    for member in zf.infolist():
+        name = member.filename.replace("..", "")
+        target = os.path.abspath(os.path.join(dst, name))
+        if not target.startswith(os.path.abspath(dst)):
+            continue
+        if member.is_dir():
+            os.makedirs(target, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with zf.open(member) as s, open(target, "wb") as d:
+                d.write(s.read())
+print("ZIP extracted successfully")
+' && EXTRACTED="true" || echo "[WARN] ZIP extract fallback triggered"
+            fi
+          fi
+
+          echo "extracted=$EXTRACTED" >> "$GITHUB_OUTPUT"
+
+      - name: Detect project strategy & generate full self-contained Android project
+        id: build_setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/gen4_build"
+
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+
+            const meta = JSON.parse(fs.readFileSync("meta.json", "utf8"));
+            const projDir = path.resolve("app_proj");
+            const srcZipDir = path.resolve("src_zip");
+
+            function walk(dir) {
+              let files = [];
+              if (!fs.existsSync(dir)) return files;
+              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const full = path.join(dir, entry.name);
+                if (entry.isDirectory()) files = files.concat(walk(full));
+                else files.push(full);
+              }
+              return files;
+            }
+
+            const zipFiles = walk(srcZipDir);
+            const hasGradlew = zipFiles.some(f => path.basename(f) === "gradlew");
+            const hasBuildGradle = zipFiles.some(f => path.basename(f) === "build.gradle" || path.basename(f) === "build.gradle.kts");
+            const indexHtml = zipFiles.find(f => path.basename(f).toLowerCase() === "index.html");
+
+            function writeFile(rel, content) {
+              const full = path.join(projDir, rel);
+              fs.mkdirSync(path.dirname(full), { recursive: true });
+              fs.writeFileSync(full, content);
+            }
+
+            // Generate 1x1 / scaled PNG icon bytes in pure Node (no external tools required)
+            function makePng(width, height, r, g, b) {
+              const zlib = require("zlib");
+              function crc32(buf) {
+                let c = 0xffffffff;
+                for (let i = 0; i < buf.length; i++) {
+                  c ^= buf[i];
+                  for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+                }
+                return (c ^ 0xffffffff) >>> 0;
+              }
+              function chunk(type, data) {
+                const len = Buffer.alloc(4);
+                len.writeUInt32BE(data.length, 0);
+                const tBuf = Buffer.from(type, "ascii");
+                const crcBuf = Buffer.alloc(4);
+                crcBuf.writeUInt32BE(crc32(Buffer.concat([tBuf, data])), 0);
+                return Buffer.concat([len, tBuf, data, crcBuf]);
+              }
+              const raw = Buffer.alloc(height * (1 + width * 4));
+              for (let y = 0; y < height; y++) {
+                const rowStart = y * (1 + width * 4);
+                raw[rowStart] = 0;
+                for (let x = 0; x < width; x++) {
+                  const idx = rowStart + 1 + x * 4;
+                  const border = x === 0 || y === 0 || x === width - 1 || y === height - 1;
+                  raw[idx] = border ? 255 : r;
+                  raw[idx + 1] = border ? 255 : g;
+                  raw[idx + 2] = border ? 255 : b;
+                  raw[idx + 3] = 255;
+                }
+              }
+              const ihdr = Buffer.alloc(13);
+              ihdr.writeUInt32BE(width, 0);
+              ihdr.writeUInt32BE(height, 4);
+              ihdr[8] = 8; // bit depth
+              ihdr[9] = 6; // RGBA
+              ihdr[10] = 0;
+              ihdr[11] = 0;
+              ihdr[12] = 0;
+              const idat = zlib.deflateSync(raw);
+              const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+              return Buffer.concat([sig, chunk("IHDR", ihdr), chunk("IDAT", idat), chunk("IEND", Buffer.alloc(0))]);
+            }
+
+            // If existing Android project with gradlew is provided in ZIP, copy it directly & guarantee resources
+            if (hasGradlew && hasBuildGradle) {
+              const gradleRoot = path.dirname(zipFiles.find(f => path.basename(f) === "gradlew"));
+              fs.cpSync(gradleRoot, projDir, { recursive: true });
+              fs.appendFileSync(process.env.GITHUB_OUTPUT, "strategy=existing_gradle\n");
+              return;
+            }
+
+            // Otherwise build a full standalone Android WebView project with embedded assets & resources
+            let startUrl = meta.targetUrl || "https://example.com";
+            if (indexHtml) {
+              const webRoot = path.dirname(indexHtml);
+              const assetsDst = path.join(projDir, "app/src/main/assets/www");
+              fs.cpSync(webRoot, assetsDst, { recursive: true });
+              startUrl = "file:///android_asset/www/index.html";
+            }
+
+            const pkgPath = meta.packageName.replace(/\./g, "/");
+            const escapedAppName = meta.appName.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "\\\"");
+            const escapedUrl = startUrl.replace(/"/g, "\\\"");
+
+            writeFile("settings.gradle", `rootProject.name = "${meta.appName.replace(/[^a-zA-Z0-9_-]/g, "") || "Gen4App"}"\ninclude ":app"\n`);
+
+            writeFile("build.gradle", `
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath "com.android.tools.build:gradle:8.2.2"
+    }
+}
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+tasks.register("clean", Delete) {
+    delete rootProject.buildDir
+}
+`.trim() + "\n");
+
+            writeFile("gradle.properties", `
+org.gradle.jvmargs=-Xmx2560m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+`.trim() + "\n");
+
+            writeFile("app/build.gradle", `
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "${meta.packageName}"
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "${meta.packageName}"
+        minSdk 23
+        targetSdk 34
+        versionCode 1
+        versionName "${meta.versionName}"
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            shrinkResources false
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+        debug {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation "androidx.appcompat:appcompat:1.6.1"
+    implementation "androidx.webkit:webkit:1.9.0"
+}
+`.trim() + "\n");
+
+            writeFile("app/proguard-rules.pro", `-keep class ${meta.packageName}.** { *; }\n`);
+
+            writeFile("app/src/main/AndroidManifest.xml", `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+    <application
+        android:allowBackup="true"
+        android:usesCleartextTraffic="true"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+
+</manifest>
+`.trim() + "\n");
+
+            writeFile("app/src/main/res/values/strings.xml", `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">${escapedAppName}</string>
+    <string name="start_url">${escapedUrl}</string>
+</resources>
+`.trim() + "\n");
+
+            writeFile(`app/src/main/java/${pkgPath}/MainActivity.java`, `package ${meta.packageName};
+
+import android.annotation.SuppressLint;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.view.ViewGroup;
+import android.webkit.CookieManager;
+import android.webkit.ValueCallback;
+import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import androidx.appcompat.app.AppCompatActivity;
+
+public class MainActivity extends AppCompatActivity {
+
+    private static final int FILE_CHOOSER_CODE = 1004;
+    private WebView webView;
+    private ValueCallback<Uri[]> filePathCallback;
+
+    @SuppressLint("SetJavaScriptEnabled")
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        FrameLayout root = new FrameLayout(this);
+        root.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+
+        webView = new WebView(this);
+        webView.setLayoutParams(new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ));
+        root.addView(webView);
+        setContentView(root);
+
+        WebSettings settings = webView.getSettings();
+        settings.setJavaScriptEnabled(true);
+        settings.setJavaScriptCanOpenWindowsAutomatically(true);
+        settings.setDomStorageEnabled(true);
+        settings.setDatabaseEnabled(true);
+        settings.setAllowFileAccess(true);
+        settings.setAllowContentAccess(true);
+        settings.setLoadWithOverviewMode(true);
+        settings.setUseWideViewPort(true);
+        settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+
+        CookieManager cookieManager = CookieManager.getInstance();
+        cookieManager.setAcceptCookie(true);
+        cookieManager.setAcceptThirdPartyCookies(webView, true);
+
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                Uri uri = request.getUrl();
+                String scheme = uri != null ? uri.getScheme() : "";
+                if ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme) || "file".equalsIgnoreCase(scheme)) {
+                    return false;
+                }
+                try {
+                    Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+                    startActivity(intent);
+                    return true;
+                } catch (Exception ignored) {
+                    return false;
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    String msg = error != null && error.getDescription() != null
+                        ? error.getDescription().toString()
+                        : "Gagal memuat halaman";
+                    String html = "<html><body style=\"font-family:sans-serif;background:#0b1020;color:#eef2ff;padding:24px;text-align:center;\">"
+                        + "<h3>" + getString(R.string.app_name) + "</h3>"
+                        + "<p>" + msg + "</p>"
+                        + "<button onclick=\"location.reload()\" style=\"padding:10px 18px;border-radius:8px;border:0;background:#3b82f6;color:#fff;font-weight:bold;\">Muat Ulang</button>"
+                        + "</body></html>";
+                    view.loadDataWithBaseURL(null, html, "text/html", "UTF-8", null);
+                }
+            }
+        });
+
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public boolean onShowFileChooser(WebView wv, ValueCallback<Uri[]> cb, FileChooserParams params) {
+                if (filePathCallback != null) {
+                    filePathCallback.onReceiveValue(null);
+                }
+                filePathCallback = cb;
+                try {
+                    Intent intent = params.createIntent();
+                    startActivityForResult(intent, FILE_CHOOSER_CODE);
+                    return true;
+                } catch (Exception e) {
+                    filePathCallback = null;
+                    return false;
+                }
+            }
+        });
+
+        String startUrl = getString(R.string.start_url);
+        webView.loadUrl(startUrl);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == FILE_CHOOSER_CODE && filePathCallback != null) {
+            Uri[] results = WebChromeClient.FileChooserParams.parseResult(resultCode, data);
+            filePathCallback.onReceiveValue(results);
+            filePathCallback = null;
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (webView != null && webView.canGoBack()) {
+            webView.goBack();
+        } else {
+            super.onBackPressed();
+        }
+    }
+}
+`.trim() + "\n");
+
+            // Generate launcher icon resources across standard densities
+            const densities = [
+              { dir: "mipmap-mdpi", size: 48 },
+              { dir: "mipmap-hdpi", size: 72 },
+              { dir: "mipmap-xhdpi", size: 96 },
+              { dir: "mipmap-xxhdpi", size: 144 },
+              { dir: "mipmap-xxxhdpi", size: 192 }
+            ];
+            for (const d of densities) {
+              const pngBuf = makePng(d.size, d.size, 37, 99, 235);
+              const iconFull = path.join(projDir, "app/src/main/res", d.dir, "ic_launcher.png");
+              const roundFull = path.join(projDir, "app/src/main/res", d.dir, "ic_launcher_round.png");
+              fs.mkdirSync(path.dirname(iconFull), { recursive: true });
+              fs.writeFileSync(iconFull, pngBuf);
+              fs.writeFileSync(roundFull, pngBuf);
+            }
+
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, "strategy=generated_webview\n");
+          '
+
+      - name: Ensure Gradle wrapper exists & compile APK with auto-fallback
+        id: compile_apk
+        shell: bash
+        run: |
+          set -u
+          cd "$RUNNER_TEMP/gen4_build/app_proj"
+
+          if [ ! -f "gradlew" ]; then
+            gradle wrapper --gradle-version 8.4 --distribution-type bin --no-daemon || true
+          fi
+
+          if [ -f "gradlew" ]; then
+            chmod +x gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+
+          BUILT="false"
+
+          echo "[BUILD] Attempt 1: assembleRelease"
+          if $GRADLE_CMD assembleRelease --no-daemon --stacktrace; then
+            BUILT="true"
+          fi
+
+          if [ "$BUILT" != "true" ]; then
+            echo "[FALLBACK] Attempt 2: assembleDebug"
+            if $GRADLE_CMD assembleDebug --no-daemon --stacktrace; then
+              BUILT="true"
+            fi
+          fi
+
+          if [ "$BUILT" != "true" ]; then
+            echo "[FALLBACK] Attempt 3: offline/refresh dependencies + assembleDebug"
+            if $GRADLE_CMD assembleDebug --refresh-dependencies --no-daemon; then
+              BUILT="true"
+            fi
+          fi
+
+          APK_FOUND=$(find "$RUNNER_TEMP/gen4_build/app_proj" -name "*.apk" -type f | head -n 1)
+          if [ -z "$APK_FOUND" ]; then
+            echo "[ERROR] No APK produced by Gradle"
+            exit 1
+          fi
+
+          OUT_APK="$RUNNER_TEMP/gen4_build/out/app-${{ steps.init.outputs.job_id }}.apk"
+          cp "$APK_FOUND" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload APK artifact for GithubWorker
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ steps.init.outputs.job_id }}
+          path: ${{ runner.temp }}/gen4_build/out/*.apk
+          if-no-files-found: error
+          retention-days: 1
