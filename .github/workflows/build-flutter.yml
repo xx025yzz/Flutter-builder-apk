@@ -1,141 +1,706 @@
-name: Build Flutter APK Super OP (Gen 4)
+name: Build Flutter APK
+
+# Dipicu oleh bot lewat:
+#   POST /repos/{repo}/actions/workflows/build-flutter.yml/dispatches
+#   { ref: "main", inputs: { jobId, userId, payload } }
+# Kontrak yang dipertahankan dengan bot (worker/githubWorker.js):
+#   - nama artifact "apk-<jobId>", berisi tepat satu file .apk utama
+#   - run dicari bot berdasarkan waktu pembuatan (<120 detik), jadi run-name memuat jobId
+run-name: "Build Flutter APK ${{ inputs.jobId || github.run_id }}"
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: 'Build Job ID'
-        required: true
+        description: "ID job dari bot (huruf, angka, titik, minus, underscore)"
+        required: false
+        default: ""
         type: string
       userId:
-        description: 'User ID'
-        required: true
+        description: "ID user Telegram (hanya untuk pencatatan)"
+        required: false
+        default: ""
         type: string
       payload:
-        description: 'JSON payload string'
-        required: true
+        description: "JSON: appName, buildType (debug|release), zipAssetUrl, zipReleaseTag, projectDir, flutterVersion (opsional, x.y.z)"
+        required: false
+        default: "{}"
         type: string
 
 permissions:
   contents: read
-  actions: write
+
+concurrency:
+  group: flutter-build-${{ inputs.jobId || github.run_id }}
+  cancel-in-progress: false   # jangan membatalkan build user lain
+
+env:
+  DIAG: ${{ github.workspace }}/_diag
+  OUT: ${{ github.workspace }}/_out
+  GRADLE_OPTS: "-Dorg.gradle.console=plain"
 
 jobs:
-  build-flutter-op:
+  build:
+    name: Build Flutter APK
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
-      - name: Checkout runner repo (best effort)
-        uses: actions/checkout@v4
-        continue-on-error: true
-
-      - name: Setup Flutter SDK
-        uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-          cache: true
-
-      - name: Parse payload & prepare workspace
-        id: prep
+      # ───────────────────────── 1. ENVIRONMENT SETUP ─────────────────────────
+      - name: "[1/13] Environment setup & validasi input"
+        id: init
+        timeout-minutes: 5
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/gen4_flutter/src_zip" "$RUNNER_TEMP/gen4_flutter/out"
-          cd "$RUNNER_TEMP/gen4_flutter"
-
-          node -e '
-            const fs = require("fs");
-            let parsed = {};
-            try { parsed = JSON.parse(process.env.RAW_PAYLOAD || "{}"); } catch (_) { parsed = {}; }
-            const jobId = String(process.env.JOB_ID || ("job-" + Date.now())).replace(/[^a-zA-Z0-9_-]/g, "_");
-            const zipAssetUrl = parsed.zipAssetUrl ? String(parsed.zipAssetUrl).trim() : "";
-            fs.writeFileSync("meta.json", JSON.stringify({ jobId, zipAssetUrl, parsed }, null, 2));
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `job_id=${jobId}\n`);
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `zip_asset_url=${zipAssetUrl}\n`);
-          '
         env:
-          JOB_ID: ${{ inputs.jobId }}
-          RAW_PAYLOAD: ${{ inputs.payload }}
-
-      - name: Download & extract Flutter ZIP (if provided)
-        shell: bash
+          IN_JOB_ID: ${{ inputs.jobId }}
+          IN_USER_ID: ${{ inputs.userId }}
+          IN_PAYLOAD: ${{ inputs.payload }}
+          REPO: ${{ github.repository }}
         run: |
-          set -u
-          cd "$RUNNER_TEMP/gen4_flutter"
-          ZIP_URL="${{ steps.prep.outputs.zip_asset_url }}"
-          if [ -n "$ZIP_URL" ]; then
-            for attempt in 1 2 3; do
-              rm -f project.zip
-              curl -fsSL --retry 2 --retry-delay 2 \
-                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
-                -H "Accept: application/octet-stream" \
-                "$ZIP_URL" -o project.zip && break
-              sleep 2
-            done
+          mkdir -p "$DIAG" "$OUT/primary" "$OUT/extra"
 
-            if [ -s "project.zip" ]; then
-              python3 -c '
-import zipfile, os
-with zipfile.ZipFile("project.zip", "r") as zf:
-    for m in zf.infolist():
-        name = m.filename.replace("..", "")
-        dst = os.path.abspath(os.path.join("src_zip", name))
-        if not dst.startswith(os.path.abspath("src_zip")):
-            continue
-        if m.is_dir():
-            os.makedirs(dst, exist_ok=True)
-        else:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with zf.open(m) as s, open(dst, "wb") as d:
-                d.write(s.read())
-'
+          cat > "$RUNNER_TEMP/lib.sh" <<'LIB'
+          ts()  { printf '%(%H:%M:%S)T' -1; }
+          log() { printf '[%s] %s\n' "$(ts)" "$*"; }
+          md()  { printf '%s\n' "$*" >> "$GITHUB_STEP_SUMMARY"; }
+          out() { printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"; }
+          stamp() { local l; while IFS= read -r l; do printf '[%(%H:%M:%S)T] %s\n' -1 "$l"; done; }
+          oneline() { tr '\r\n' '  ' | sed 's/  */ /g' | cut -c1-"${1:-300}"; }
+          fail() { # fail "Judul" "Pesan" [marker]
+            echo "::error title=$1::$(printf '%s' "$2" | oneline 400)"
+            [ -n "${3:-}" ] && echo "$3" >> "$DIAG/markers.log"
+            exit 1
+          }
+          NET_RE='Could not (GET|HEAD)|Read timed out|Connect timed out|Connection (reset|refused)|Unable to tunnel|UnknownHostException|SocketTimeoutException|status code 5(00|02|03|04)|Premature end of Content-Length|Remote host terminated'
+          # Retry HANYA untuk error jaringan. Error kompilasi tidak pernah diulang.
+          retry_net() { # retry_net <logfile> <cmd...>
+            local logf=$1; shift; local n=1 max=3 rc tmp
+            while :; do
+              tmp=$(mktemp)
+              set +e; "$@" 2>&1 | tee "$tmp" | stamp; rc=${PIPESTATUS[0]}; set -e
+              cat "$tmp" >> "$logf"
+              if [ "$rc" -eq 0 ]; then rm -f "$tmp"; return 0; fi
+              if [ "$n" -lt "$max" ] && grep -qE "$NET_RE" "$tmp"; then
+                log "Error jaringan terdeteksi (percobaan $n/$max). Ulangi dalam 20 detik."
+                rm -f "$tmp"; sleep 20; n=$((n+1))
+              else rm -f "$tmp"; return "$rc"; fi
+            done
+          }
+          LIB
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/lib.sh"
+
+          echo "BUILD_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "BUILD_START_ISO=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+          JOB_ID="${IN_JOB_ID:-manual-$GITHUB_RUN_ID}"
+          if ! printf '%s' "$JOB_ID" | grep -qE '^[A-Za-z0-9._-]{1,100}$'; then
+            fail "Input tidak valid" "jobId hanya boleh berisi huruf, angka, titik, minus, underscore (maks 100 karakter)." "INPUT_INVALID"
+          fi
+
+          PAYLOAD="$IN_PAYLOAD"
+          [ -z "$PAYLOAD" ] && PAYLOAD='{}'
+          if ! printf '%s' "$PAYLOAD" | jq -e 'type=="object"' >/dev/null 2>&1; then
+            fail "Input tidak valid" "payload bukan JSON object yang valid." "INPUT_INVALID"
+          fi
+          jq_s() { printf '%s' "$PAYLOAD" | jq -r --arg k "$1" '.[$k] // empty | tostring'; }
+
+          BUILD_TYPE=$(jq_s buildType | tr 'A-Z' 'a-z')
+          BUILD_TYPE=${BUILD_TYPE:-release}
+          case "$BUILD_TYPE" in debug|release) ;; *) fail "Input tidak valid" "buildType harus 'debug' atau 'release', diterima: '$BUILD_TYPE'" "INPUT_INVALID";; esac
+
+          APP_NAME=$(jq_s appName)
+          APP_SLUG=$(printf '%s' "${APP_NAME:-app}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-40)
+
+          ZIP_URL=$(jq_s zipAssetUrl)
+          if [ -n "$ZIP_URL" ]; then
+            # Hanya terima asset release dari repo ini (cegah SSRF / kebocoran token)
+            if ! printf '%s' "$ZIP_URL" | grep -qE "^https://api\.github\.com/repos/${REPO}/releases/assets/[0-9]+$"; then
+              fail "Input tidak valid" "zipAssetUrl harus berupa asset release dari repo ini (https://api.github.com/repos/${REPO}/releases/assets/<id>)." "INPUT_INVALID"
             fi
           fi
 
-      - name: Locate or scaffold Flutter project & build APK with fallback
+          FLUTTER_VER=$(jq_s flutterVersion)
+          if [ -n "$FLUTTER_VER" ] && ! printf '%s' "$FLUTTER_VER" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            fail "Input tidak valid" "flutterVersion harus berformat x.y.z (contoh 3.24.5), diterima: '$FLUTTER_VER'" "INPUT_INVALID"
+          fi
+          out flutter_version_req "$FLUTTER_VER"
+
+          PROJECT_DIR_HINT=$(jq_s projectDir)
+          if [ -n "$PROJECT_DIR_HINT" ]; then
+            if printf '%s' "$PROJECT_DIR_HINT" | grep -qE '(^/|\.\.|[^A-Za-z0-9._/-])'; then
+              fail "Input tidak valid" "projectDir harus path relatif tanpa '..' dan karakter khusus." "INPUT_INVALID"
+            fi
+          fi
+
+          out job_id "$JOB_ID"
+          out build_type "$BUILD_TYPE"
+          out app_slug "$APP_SLUG"
+          out zip_url "$ZIP_URL"
+          out project_dir_hint "$PROJECT_DIR_HINT"
+          out has_custom_icon "$([ -n "$(jq_s customIcon)" ] && echo true || echo false)"
+
+          echo "::group::Informasi lingkungan"
+          log "Runner : $RUNNER_OS / $RUNNER_ARCH ($(uname -r))"
+          log "CPU    : $(nproc) core | RAM: $(free -m | awk '/Mem:/{print $2" MB"}')"
+          log "Disk   :"; df -h / "$GITHUB_WORKSPACE" | sed 's/^/         /'
+          log "Commit : $GITHUB_SHA | Branch: $GITHUB_REF_NAME | Actor: $GITHUB_ACTOR"
+          log "Job ID : $JOB_ID | User ID: ${IN_USER_ID:-n/a} | Build type: $BUILD_TYPE"
+          log "Sumber : $([ -n "$ZIP_URL" ] && echo 'ZIP dari release asset' || echo 'isi repo (checkout)')"
+          echo "::endgroup::"
+
+          df -h > "$DIAG/disk-start.txt"
+          { echo "runner=$RUNNER_OS/$RUNNER_ARCH"; echo "sha=$GITHUB_SHA"; echo "job_id=$JOB_ID"; echo "build_type=$BUILD_TYPE"; } > "$DIAG/environment.txt"
+
+      - name: Checkout repository
+        uses: actions/checkout@v4   # pin ke SHA commit direkomendasikan, lihat catatan di laporan
+        with:
+          persist-credentials: false
+
+      # Sumber ZIP (opsional): diunduh dari release asset sementara yang dibuat bot
+      - name: "[2/13] Ambil sumber ZIP dari release asset (jika ada)"
+        id: fetch
+        if: steps.init.outputs.zip_url != ''
+        timeout-minutes: 10
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ZIP_URL: ${{ steps.init.outputs.zip_url }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          echo "::group::Unduh dan ekstrak ZIP"
+          ZIP="$RUNNER_TEMP/project.zip"
+          log "Mengunduh asset ZIP (retry otomatis hanya untuk error jaringan)"
+          # --max-filesize: batasi 200 MB. Authorization tidak diteruskan ke host redirect oleh curl.
+          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --max-filesize 209715200 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+            -o "$ZIP" "$ZIP_URL" || fail "Gagal mengunduh ZIP" "curl gagal mengunduh asset release. Periksa apakah release sementara masih ada dan token worker punya akses ke repo ini." "ZIP_DOWNLOAD_FAILED"
+          [ -s "$ZIP" ] || fail "ZIP kosong" "File ZIP yang diunduh berukuran 0 byte." "ZIP_DOWNLOAD_FAILED"
+          unzip -tq "$ZIP" >/dev/null 2>&1 || fail "ZIP rusak" "Pemeriksaan integritas ZIP gagal." "ZIP_INVALID"
+          # Tolak path berbahaya di dalam arsip (zip-slip)
+          ENTRIES=$(unzip -Z1 "$ZIP")
+          if grep -qE '(^/|(^|/)\.\.(/|$))' <<<"$ENTRIES"; then
+            fail "ZIP berbahaya" "Arsip berisi path absolut atau '..'. Build dihentikan." "ZIP_INVALID"
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/_job_project"
+          unzip -q -o "$ZIP" -d "$GITHUB_WORKSPACE/_job_project"
+          find "$GITHUB_WORKSPACE/_job_project" -type l -delete     # buang symlink
+          rm -f "$ZIP"
+          log "Ekstrak selesai: $(find "$GITHUB_WORKSPACE/_job_project" -type f | wc -l) file"
+          echo "::endgroup::"
+
+      # ───────────────────────── 2. PROJECT DETECTION ─────────────────────────
+      - name: "[3/13] Deteksi struktur project Flutter"
+        id: detect
+        timeout-minutes: 5
+        shell: bash
+        env:
+          ZIP_URL: ${{ steps.init.outputs.zip_url }}
+          HINT: ${{ steps.init.outputs.project_dir_hint }}
+          HAS_ICON: ${{ steps.init.outputs.has_custom_icon }}
+          REQ_FLUTTER: ${{ steps.init.outputs.flutter_version_req }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          set +e   # grep tanpa hasil bukan error; kegagalan nyata ditangani lewat fail()
+          cd "$GITHUB_WORKSPACE"
+          echo "::group::Deteksi project Flutter"
+          if [ -n "$ZIP_URL" ]; then ROOT="_job_project"; else ROOT="."; fi
+
+          if [ -n "$HINT" ]; then
+            P="$ROOT/$HINT"
+            [ -f "$P/pubspec.yaml" ] || fail "Project tidak ditemukan" "projectDir '$HINT' tidak berisi pubspec.yaml." "PROJECT_NOT_FOUND"
+          else
+            EXCL=(-not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/build/*' -not -path '*/.dart_tool/*' -not -path '*/example/*' -not -path '*/_out/*' -not -path '*/_diag/*' -not -path '*/ephemeral/*')
+            if [ "$ROOT" = "." ]; then EXCL+=(-not -path './_job_project/*'); fi
+            LIST=$(find "$ROOT" -maxdepth 5 -type f -name pubspec.yaml "${EXCL[@]}" 2>/dev/null)
+            FL=""
+            for f in $(echo "$LIST" | awk '{print gsub("/","/") " " $0}' | sort -n | cut -d' ' -f2-); do
+              if grep -qE '^flutter:|sdk:[[:space:]]*flutter' "$f"; then FL="$FL $f"; fi
+            done
+            FL=$(echo $FL)
+            if [ -z "$FL" ]; then
+              if [ -n "$(find "$ROOT" -maxdepth 5 -name settings.gradle* -not -path '*/build/*' 2>/dev/null | head -1)" ]; then
+                fail "Bukan project Flutter" "Tidak ada pubspec.yaml Flutter, tetapi ada settings.gradle (Android native). Gunakan workflow build-android.yml." "PROJECT_NOT_FOUND"
+              fi
+              fail "Project Flutter tidak ditemukan" "Tidak ada pubspec.yaml yang memuat 'flutter:' (kedalaman maks 5) di '$ROOT'. Isi top-level: $(ls -1 "$ROOT" | head -20 | tr '\n' ' ')" "PROJECT_NOT_FOUND"
+            fi
+            log "Kandidat pubspec.yaml: $FL"
+            P=$(dirname "${FL%% *}")
+          fi
+          P="${P#./}"; [ -z "$P" ] && P="."
+          log "Project dir : $P"
+          [ -d "$P/android" ] || fail "Folder android/ tidak ada" "Project Flutter tanpa folder android/. Workflow tidak membuat platform baru (flutter create) agar tidak mengubah project." "ANDROID_DIR_MISSING"
+
+          PUB="$P/pubspec.yaml"
+          DART=$(grep -E "^[[:space:]]+sdk:[[:space:]]*['\"]?[><=^0-9]" "$PUB" | head -1 | sed -E "s/^[[:space:]]+sdk:[[:space:]]*//; s/['\"]//g")
+          PINNED=$(grep -E "^[[:space:]]+flutter:[[:space:]]*['\"]?[0-9]+\.[0-9]+\.[0-9]+['\"]?[[:space:]]*(#.*)?$" "$PUB" | head -1 | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
+          FLUTTER_REQ="${REQ_FLUTTER:-$PINNED}"
+
+          # Wrapper & AGP (opsional: Flutter dapat menyuntikkan wrapper sendiri bila hilang)
+          HAS_WRAPPER=no
+          if [ -f "$P/android/gradlew" ] && [ -f "$P/android/gradle/wrapper/gradle-wrapper.jar" ]; then HAS_WRAPPER=yes; chmod +x "$P/android/gradlew"; fi
+          GRADLE_V=$(grep -oE 'gradle-[0-9][0-9A-Za-z.-]*-(bin|all)' "$P/android/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | head -1 | sed -E 's/^gradle-//; s/-(bin|all)$//')
+          AF=$(find "$P/android" -maxdepth 2 \( -name 'build.gradle' -o -name 'build.gradle.kts' -o -name 'settings.gradle' -o -name 'settings.gradle.kts' \) -not -path '*/build/*' 2>/dev/null)
+          AGP=$(grep -rhoE 'com\.android\.tools\.build:gradle:[0-9][0-9A-Za-z.-]*' $AF 2>/dev/null | head -1 | sed 's/.*://')
+          [ -z "$AGP" ] && AGP=$(grep -hoE "com\.android\.(application|library)['\"]?\)?[[:space:]]*version[[:space:]]*\(?['\"][0-9][0-9A-Za-z.-]*" $AF 2>/dev/null | head -1 | grep -oE '[0-9][0-9A-Za-z.-]*$')
+          AGP_MAJOR=${AGP%%.*}
+          if [[ "$AGP_MAJOR" =~ ^[0-9]+$ ]]; then
+            if   [ "$AGP_MAJOR" -ge 8 ]; then JAVA_V=17
+            elif [ "$AGP_MAJOR" -eq 7 ]; then JAVA_V=11
+            else JAVA_V=8; fi
+          else JAVA_V=17; log "AGP tidak terdeteksi, memakai JDK 17 (default Flutter modern)"; fi
+
+          COMPILE=$(grep -hE "^[[:space:]]*compileSdk(Version)?[[:space:]=(]+[0-9]+" $AF "$P"/android/app/build.gradle* 2>/dev/null | grep -oE '[0-9]+' | head -1)
+          HAS_NATIVE=no; [ -n "$(find "$P/android" -name CMakeLists.txt -not -path '*/build/*' 2>/dev/null | head -1)" ] && HAS_NATIVE=yes
+          N_DART=$(find "$P/lib" -name '*.dart' 2>/dev/null | wc -l)
+
+          # Peringatan dini: hal yang umum membuat build gagal / tidak sesuai harapan
+          grep -qE "^[[:space:]]+git:" "$PUB" && echo "::warning title=Dependency git::pubspec memakai dependency 'git:'. Repo privat akan gagal (tidak ada kredensial)."
+          grep -qE "^[[:space:]]+path:[[:space:]]*['\"]?\.\./" "$PUB" && echo "::warning title=Dependency path eksternal::pubspec memakai 'path: ../...' di luar project. Folder itu tidak ada di runner, pub get akan gagal."
+          grep -q "flutter_launcher_icons" "$PUB" && echo "::notice title=Launcher icon::flutter_launcher_icons terdeteksi, tetapi workflow tidak meregenerasi ikon (tidak mengubah resource). Pastikan ikon hasil generate sudah ada di android/app/src/main/res."
+          grep -qE "key\.properties" "$P"/android/app/build.gradle* 2>/dev/null && [ ! -f "$P/android/key.properties" ] && echo "::notice title=key.properties tidak ada::Release memakai key.properties yang tidak ada di sumber. Isi GitHub Secrets signing agar APK release ditandatangani."
+          [ "$HAS_ICON" = true ] && echo "::notice title=Custom icon diabaikan::payload.customIcon adalah file_id Telegram; workflow tidak punya akses ke Telegram dan tidak mengubah resource."
+
+          out project_dir "$P"; out java_version "$JAVA_V"; out compile_sdk "${COMPILE:-}"
+          out app_modules ""; out ndk_version ""; out cmake_version ""; out has_native "$HAS_NATIVE"
+          out has_wrapper "$HAS_WRAPPER"; out flutter_version "$FLUTTER_REQ"
+
+          { echo "project_dir=$P"; echo "dart_sdk_constraint=$DART"; echo "flutter_pinned=$PINNED requested=$REQ_FLUTTER"
+            echo "gradle=$GRADLE_V agp=$AGP jdk=$JAVA_V wrapper_in_project=$HAS_WRAPPER"; echo "compileSdk=$COMPILE native=$HAS_NATIVE dart_files=$N_DART"; } > "$DIAG/detection.txt"
+          sed 's/^/    /' "$DIAG/detection.txt"
+          echo "::endgroup::"
+
+          md "## Deteksi project Flutter"
+          md "| Item | Nilai |"; md "|---|---|"
+          md "| Direktori project | \`$P\` |"
+          md "| Dart SDK (pubspec) | \`${DART:-?}\` |"
+          md "| Flutter | \`${FLUTTER_REQ:-stable (tidak dipatok)}\` |"
+          md "| Gradle / AGP / JDK | \`${GRADLE_V:-?}\` / \`${AGP:-?}\` / \`$JAVA_V\` |"
+          md "| compileSdk / native / file Dart | \`${COMPILE:-dari Flutter}\` / $HAS_NATIVE / $N_DART |"
+          md ""
+
+      # ───────────────────────── 3. JAVA SETUP ─────────────────────────
+      - name: "[4/13] Setup JDK (otomatis sesuai AGP)"
+        id: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ steps.detect.outputs.java_version }}
+
+      - name: "[4/13] Setup Flutter SDK"
+        id: flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ steps.detect.outputs.flutter_version }}
+          cache: true
+
+      # ───────────────────────── 4. ANDROID SDK SETUP ─────────────────────────
+      - name: "[5/13] Setup Android SDK"
+        id: sdk_base
+        uses: android-actions/setup-android@v3
+
+      - name: "[5/13] Install platform, NDK, CMake sesuai kebutuhan project"
+        id: sdk
+        timeout-minutes: 15
+        shell: bash
+        env:
+          COMPILE: ${{ steps.detect.outputs.compile_sdk }}
+          NDK_V: ${{ steps.detect.outputs.ndk_version }}
+          CMAKE_V: ${{ steps.detect.outputs.cmake_version }}
+          HAS_NATIVE: ${{ steps.detect.outputs.has_native }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          echo "::group::sdkmanager"
+          SM="sdkmanager"
+          install() { retry_net "$DIAG/sdk.log" bash -c "yes | $SM --install '$1'" >/dev/null && log "terpasang: $1" || echo "::warning title=SDK::Gagal memasang '$1'. AGP akan mencoba mengunduh sendiri saat build."; }
+          install "platform-tools"
+          [[ "$COMPILE" =~ ^[0-9]+$ ]] && install "platforms;android-$COMPILE"
+          [ -n "$NDK_V" ] && install "ndk;$NDK_V"
+          [ -n "$CMAKE_V" ] && install "cmake;$CMAKE_V"
+          # build-tools: jika belum ada sama sekali, pasang satu agar apksigner/aapt2 tersedia untuk validasi
+          if ! ls "$ANDROID_HOME"/build-tools/* >/dev/null 2>&1; then install "build-tools;34.0.0"; fi
+          yes | $SM --licenses >/dev/null 2>&1 || true
+          log "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME" | sed 's/^/    /'
+          echo "::endgroup::"
+
+      # ───────────────────────── 5. GRADLE VALIDATION ─────────────────────────
+      - name: "[6/13] Validasi Gradle Wrapper (jika ada di android/)"
+        id: wrapper
+        if: steps.detect.outputs.has_wrapper == 'yes'
+        uses: gradle/actions/wrapper-validation@v4
+
+      - name: "[6/13] Setup Gradle (cache dependency, fallback otomatis jika cache gagal)"
+        id: gradle_setup
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.ref != 'refs/heads/main' }}
+
+      - name: "[6/13] Tuning Gradle di GRADLE_USER_HOME (tidak mengubah file project)"
+        id: tuning
         shell: bash
         run: |
-          set -u
-          cd "$RUNNER_TEMP/gen4_flutter"
+          source "$RUNNER_TEMP/lib.sh"
+          mkdir -p "$HOME/.gradle"
+          # GRADLE_USER_HOME/gradle.properties lebih diutamakan daripada gradle.properties project
+          cat >> "$HOME/.gradle/gradle.properties" <<'PROPS'
+          org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
+          kotlin.daemon.jvmargs=-Xmx1g
+          org.gradle.daemon=false
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          org.gradle.workers.max=2
+          org.gradle.internal.http.connectionTimeout=60000
+          org.gradle.internal.http.socketTimeout=60000
+          PROPS
+          log "Gradle user properties ditulis (daemon off, parallel on, heap 3g, timeout HTTP 60 dtk)"
 
-          PUBSPEC=$(find src_zip -maxdepth 3 -name "pubspec.yaml" 2>/dev/null | head -n 1)
-          if [ -n "$PUBSPEC" ]; then
-            PROJ_DIR=$(dirname "$PUBSPEC")
-          else
-            PROJ_DIR="$RUNNER_TEMP/gen4_flutter/scaffold_app"
-            flutter create --platforms=android "$PROJ_DIR"
+      # ───────────────────────── 6. DEPENDENCY RESOLUTION ─────────────────────────
+      - name: "[7/13] Resolusi dependency: flutter pub get (retry hanya untuk error jaringan)"
+        id: resolve
+        timeout-minutes: 15
+        shell: bash
+        env:
+          P: ${{ steps.detect.outputs.project_dir }}
+          CI: "true"
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          cd "$GITHUB_WORKSPACE/$P"
+          : > "$DIAG/resolve.log"
+          flutter config --no-analytics >/dev/null 2>&1 || true
+          flutter config --android-sdk "$ANDROID_HOME" >/dev/null 2>&1 || true
+          echo "::group::flutter --version"
+          flutter --version 2>&1 | tee -a "$DIAG/resolve.log" | stamp
+          echo "::endgroup::"
+          echo "::group::flutter pub get"
+          # Tidak ada pub upgrade/downgrade otomatis dan pubspec tidak diubah; hasil resolusi harus apa adanya.
+          retry_net "$DIAG/resolve.log" flutter pub get
+          echo "::endgroup::"
+
+      # ───────────────────────── 7. BUILD EXECUTION ─────────────────────────
+      - name: "[8/13] Build Flutter APK"
+        id: build
+        timeout-minutes: 40
+        shell: bash
+        env:
+          P: ${{ steps.detect.outputs.project_dir }}
+          BUILD_TYPE: ${{ steps.init.outputs.build_type }}
+          CI: "true"
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          cd "$GITHUB_WORKSPACE/$P"
+          log "Menjalankan: flutter build apk --$BUILD_TYPE --no-tree-shake-icons"
+          echo "::group::flutter build apk"
+          set +e
+          flutter build apk "--$BUILD_TYPE" --no-tree-shake-icons 2>&1 | tee "$DIAG/build.log" | stamp
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "::endgroup::"
+          echo "build_exit_code=$RC" > "$DIAG/build-exit.txt"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error title=Flutter build gagal::flutter build apk --$BUILD_TYPE keluar dengan kode $RC. Lihat bagian diagnosis dan artifact diagnostics."
+            exit "$RC"
+          fi
+          log "Flutter build sukses"
+
+      # ───────────────────────── 8. APK DISCOVERY ─────────────────────────
+      - name: "[9/13] Temukan APK"
+        id: discover
+        timeout-minutes: 5
+        shell: bash
+        env:
+          P: ${{ steps.detect.outputs.project_dir }}
+          BUILD_TYPE: ${{ steps.init.outputs.build_type }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          cd "$GITHUB_WORKSPACE/$P"
+          echo "::group::Pencarian APK"
+          # Lokasi resmi Flutter lebih diutamakan; lokasi Gradle hanya cadangan.
+          mapfile -t APKS < <(find build/app/outputs/flutter-apk -maxdepth 1 -type f -name '*.apk' 2>/dev/null | sort)
+          [ "${#APKS[@]}" -eq 0 ] && mapfile -t APKS < <(find build/app/outputs/apk -type f -name '*.apk' -not -path '*/androidTest/*' -not -name '*unaligned*' 2>/dev/null | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            { echo "Isi build/app/outputs:"; find build/app/outputs -maxdepth 4 2>/dev/null | head -50; } | tee "$DIAG/discovery.log"
+            fail "APK tidak ditemukan" "flutter build sukses tetapi tidak ada *.apk di build/app/outputs/flutter-apk maupun build/app/outputs/apk. Periksa apakah build mengeluarkan AAB saja atau outputDir diubah." "APK_NOT_FOUND"
+          fi
+          log "Ditemukan ${#APKS[@]} APK:"
+          for f in "${APKS[@]}"; do printf '    %s (%s bytes)\n' "$f" "$(stat -c%s "$f")"; done | tee "$DIAG/discovery.log"
+
+          MATCH=()
+          for f in "${APKS[@]}"; do [[ "$(basename "$f" | tr A-Z a-z)" == *"$BUILD_TYPE"* ]] && MATCH+=("$f"); done
+          if [ "${#MATCH[@]}" -eq 0 ]; then
+            echo "::warning title=Varian tidak cocok::Tidak ada APK yang namanya memuat '$BUILD_TYPE'. Memakai semua APK yang ada."
+            MATCH=("${APKS[@]}")
+          fi
+          # Primary: yang terbesar (build tanpa split-per-abi hanya menghasilkan satu APK)
+          PRIMARY=""; BEST=-1
+          for f in "${MATCH[@]}"; do s=$(stat -c%s "$f"); [ "$s" -gt "$BEST" ] && { BEST=$s; PRIMARY=$f; }; done
+          [ "${#MATCH[@]}" -gt 1 ] && echo "::notice title=Banyak APK::${#MATCH[@]} APK cocok. Primary: $PRIMARY. Sisanya diunggah sebagai artifact tambahan."
+          cp "$PRIMARY" "$OUT/primary/_primary.apk"
+          i=0; for f in "${MATCH[@]}"; do [ "$f" = "$PRIMARY" ] && continue; i=$((i+1)); cp "$f" "$OUT/extra/$(basename "$f")"; done
+          out primary_src "$PRIMARY"; out variant "$BUILD_TYPE"; out extra_count "$i"
+          log "Primary: $PRIMARY | variant: $BUILD_TYPE"
+          echo "::endgroup::"
+
+      # ───────────────────────── 9. SIGNING (opsional) & APK VALIDATION ─────────────────────────
+      - name: "[10/13] Tanda tangan dengan GitHub Secrets (opsional)"
+        id: sign
+        timeout-minutes: 10
+        shell: bash
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          BUILD_TYPE: ${{ steps.init.outputs.build_type }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          APK="$OUT/primary/_primary.apk"
+          if [ "$BUILD_TYPE" != "release" ]; then log "Build debug: tidak ditandatangani ulang."; out resigned false; exit 0; fi
+          if [ -z "$KS_B64" ] || [ -z "$KS_PASS" ] || [ -z "$KEY_ALIAS" ]; then
+            log "Secrets signing tidak lengkap: APK dipakai apa adanya (signing bawaan project, atau unsigned)."
+            out resigned false; exit 0
+          fi
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          [ -n "$BT" ] || fail "Build-tools tidak ada" "apksigner/zipalign tidak ditemukan di $ANDROID_HOME/build-tools." "SIGNING_TOOL_MISSING"
+          KS="$RUNNER_TEMP/release.jks"
+          umask 077
+          printf '%s' "$KS_B64" | base64 -d > "$KS" 2>/dev/null || fail "Keystore tidak valid" "ANDROID_KEYSTORE_BASE64 bukan base64 yang valid." "SIGNING_FAILED"
+          export KS_PASS KEY_PASS="${KEY_PASS:-$KS_PASS}"
+          "$BT/zipalign" -f -p 4 "$APK" "$RUNNER_TEMP/aligned.apk"
+          "$BT/apksigner" sign --ks "$KS" --ks-key-alias "$KEY_ALIAS" --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
+              --out "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/aligned.apk" 2>&1 | sed -E 's/(pass(word)?[=: ]+).*/\1***/I' \
+              || fail "Signing gagal" "apksigner gagal. Periksa alias dan password keystore di GitHub Secrets." "SIGNING_FAILED"
+          [ -s "$RUNNER_TEMP/signed.apk" ] || fail "Signing gagal" "File hasil signing kosong." "SIGNING_FAILED"
+          mv "$RUNNER_TEMP/signed.apk" "$APK"
+          rm -f "$KS" "$RUNNER_TEMP/aligned.apk"
+          out resigned true
+          log "APK release ditandatangani dengan keystore dari Secrets"
+
+      - name: "[10/13] Validasi & penamaan APK"
+        id: validate
+        timeout-minutes: 5
+        shell: bash
+        env:
+          APP_SLUG: ${{ steps.init.outputs.app_slug }}
+          VARIANT: ${{ steps.discover.outputs.variant }}
+          BUILD_TYPE: ${{ steps.init.outputs.build_type }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          set +e   # grep/aapt2 tanpa hasil bukan error; kegagalan nyata ditangani lewat fail()
+          cd "$OUT/primary"
+          APK="_primary.apk"
+          echo "::group::Validasi APK"
+          [ -s "$APK" ] || fail "APK tidak valid" "File APK kosong." "APK_INVALID"
+          unzip -tq "$APK" >/dev/null 2>&1 || fail "APK tidak valid" "Pemeriksaan integritas ZIP gagal (APK rusak)." "APK_INVALID"
+          LISTING=$(unzip -l "$APK")
+          grep -q 'AndroidManifest.xml' <<<"$LISTING" || fail "APK tidak valid" "AndroidManifest.xml tidak ada di dalam APK." "APK_INVALID"
+          if ! grep -qE 'classes[0-9]*\.dex' <<<"$LISTING"; then
+            echo "::warning title=Tanpa classes.dex::APK tidak berisi classes.dex (wajar hanya untuk app tanpa kode)."
           fi
 
-          cd "$PROJ_DIR"
-          flutter pub get || flutter pub get --no-example || true
-
-          BUILT="false"
-          if flutter build apk --release --no-pub; then
-            BUILT="true"
-          elif flutter build apk --release; then
-            BUILT="true"
-          elif flutter build apk --debug; then
-            BUILT="true"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          PKG=""; VER=""; VCODE=""
+          if [ -n "$BT" ] && [ -x "$BT/aapt2" ]; then
+            BADGE=$("$BT/aapt2" dump badging "$APK" 2>/dev/null | head -1 || true)
+            PKG=$(printf '%s' "$BADGE" | sed -nE "s/.*package: name='([^']*)'.*/\1/p")
+            VCODE=$(printf '%s' "$BADGE" | sed -nE "s/.*versionCode='([^']*)'.*/\1/p")
+            VER=$(printf '%s' "$BADGE" | sed -nE "s/.*versionName='([^']*)'.*/\1/p")
           fi
-
-          if [ "$BUILT" != "true" ]; then
-            echo "[ERROR] Flutter APK build failed across all fallbacks"
-            exit 1
+          SIGNED=no; CERT=""
+          if [ -n "$BT" ] && [ -x "$BT/apksigner" ]; then
+            if V=$("$BT/apksigner" verify --print-certs "$APK" 2>&1); then
+              SIGNED=yes; CERT=$(printf '%s' "$V" | grep -E 'certificate SHA-256 digest' | head -1 | sed 's/.*: //')
+            fi
           fi
+          SZ=$(stat -c%s "$APK")
+          [ "$SIGNED" = no ] && [ "$BUILD_TYPE" = release ] && echo "::warning title=APK release belum ditandatangani::APK tidak lolos apksigner verify, jadi TIDAK bisa diinstal di perangkat. Isi GitHub Secrets signing atau konfigurasikan signingConfig di project. Workflow tidak membuat key otomatis."
 
-          APK_FILE=$(find build/app/outputs -name "*.apk" -type f | head -n 1)
-          if [ -z "$APK_FILE" ]; then
-            echo "[ERROR] No APK found after Flutter build"
-            exit 1
-          fi
+          SAFE_VER=$(printf '%s' "${VER:-unknown}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-20)
+          SAFE_VAR=$(printf '%s' "${VARIANT:-$BUILD_TYPE}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-40)
+          NAME="${APP_SLUG}-${SAFE_VAR}-v${SAFE_VER}-${GITHUB_SHA::7}-$(date -u +%Y%m%d-%H%M%S)$([ "$SIGNED" = no ] && echo -unsigned).apk"
+          mv "$APK" "$NAME"
+          log "APK akhir : $NAME ($SZ bytes) | package=$PKG versionName=$VER versionCode=$VCODE | signed=$SIGNED"
+          echo "::endgroup::"
 
-          OUT_APK="$RUNNER_TEMP/gen4_flutter/out/flutter-${{ steps.prep.outputs.job_id }}.apk"
-          cp "$APK_FILE" "$OUT_APK"
-          ls -lh "$OUT_APK"
+          out apk_name "$NAME"; out apk_size "$SZ"; out apk_package "$PKG"; out apk_version "$VER"; out apk_signed "$SIGNED"
+          { echo "apk=$NAME"; echo "size=$SZ"; echo "package=$PKG"; echo "versionName=$VER"; echo "versionCode=$VCODE"; echo "signed=$SIGNED"; echo "cert_sha256=$CERT"; } > "$DIAG/apk-info.txt"
 
-      - name: Upload Flutter APK artifact
+      # ───────────────────────── 10. ARTIFACT UPLOAD ─────────────────────────
+      - name: "[11/13] Upload APK utama (apk-<jobId>)"
+        id: upload_apk
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ steps.prep.outputs.job_id }}
-          path: ${{ runner.temp }}/gen4_flutter/out/*.apk
+          name: apk-${{ steps.init.outputs.job_id }}
+          path: ${{ env.OUT }}/primary/*.apk
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload APK tambahan (jika project menghasilkan lebih dari satu)
+        id: upload_extra
+        if: steps.discover.outputs.extra_count != '' && steps.discover.outputs.extra_count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: extra-outputs-${{ steps.init.outputs.job_id }}
+          path: ${{ env.OUT }}/extra/*
+          if-no-files-found: ignore
+          retention-days: 7
+          compression-level: 0
+
+      # ───────────────────────── 11. DIAGNOSTIC COLLECTION ─────────────────────────
+      - name: "[12/13] Diagnosis kegagalan"
+        id: diagnose
+        if: failure()
+        shell: bash
+        env:
+          O_INIT: ${{ steps.init.outcome }}
+          O_FETCH: ${{ steps.fetch.outcome }}
+          O_DETECT: ${{ steps.detect.outcome }}
+          O_JAVA: ${{ steps.java.outcome }}
+          O_FLUTTER: ${{ steps.flutter.outcome }}
+          O_SDK_BASE: ${{ steps.sdk_base.outcome }}
+          O_SDK: ${{ steps.sdk.outcome }}
+          O_WRAPPER: ${{ steps.wrapper.outcome }}
+          O_GRADLE_SETUP: ${{ steps.gradle_setup.outcome }}
+          O_RESOLVE: ${{ steps.resolve.outcome }}
+          O_BUILD: ${{ steps.build.outcome }}
+          O_DISCOVER: ${{ steps.discover.outcome }}
+          O_SIGN: ${{ steps.sign.outcome }}
+          O_VALIDATE: ${{ steps.validate.outcome }}
+          O_UPLOAD: ${{ steps.upload_apk.outcome }}
+          JOB_ID_ENV: ${{ steps.init.outputs.job_id }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh" 2>/dev/null || true
+          mkdir -p "$DIAG"
+          df -h > "$DIAG/disk-end.txt" 2>/dev/null || true
+
+          STAGE="tidak diketahui"
+          for pair in \
+            "O_INIT|Environment setup & validasi input" "O_FETCH|Unduh/ekstrak ZIP sumber" "O_DETECT|Deteksi project" \
+            "O_JAVA|Setup JDK" "O_FLUTTER|Setup Flutter SDK" "O_SDK_BASE|Setup Android SDK" "O_SDK|Install komponen SDK/NDK/CMake" \
+            "O_WRAPPER|Validasi Gradle Wrapper" "O_GRADLE_SETUP|Setup Gradle/cache" "O_RESOLVE|flutter pub get" \
+            "O_BUILD|Build Flutter" "O_DISCOVER|Pencarian APK" "O_SIGN|Signing APK" "O_VALIDATE|Validasi APK" "O_UPLOAD|Upload artifact"; do
+            v="${pair%%|*}"; [ "${!v:-}" = "failure" ] && { STAGE="${pair#*|}"; break; }
+          done
+
+          # Gabungkan semua log yang tersedia (urut: resolve, build, sdk, discovery)
+          ALL="$DIAG/_all.log"; : > "$ALL"
+          for f in resolve.log build.log sdk.log discovery.log markers.log; do [ -f "$DIAG/$f" ] && cat "$DIAG/$f" >> "$ALL"; done
+
+          CAT="Error tidak terklasifikasi"; CAUSE="Pola error tidak dikenali oleh diagnosis otomatis. Baca pesan asli di bawah."; FIX="Buka build.log di artifact diagnostics dan cari baris pertama 'What went wrong' atau 'FAILED'."
+          m() { grep -qiE "$1" "$ALL"; }
+          if   m 'No space left on device|ENOSPC';                                  then CAT="Disk penuh";                 CAUSE="Runner kehabisan ruang disk (cek disk-end.txt).";                              FIX="Kurangi ukuran project/dependency, hapus file besar dari ZIP, atau pakai runner dengan disk lebih besar."
+          elif m 'OutOfMemoryError|GC overhead limit|Java heap space|Daemon.*disappeared|Metaspace'; then CAT="Kehabisan memori";      CAUSE="Heap Gradle/Kotlin/R8 tidak cukup.";                                          FIX="Naikkan org.gradle.jvmargs (workflow memakai -Xmx3g) atau kurangi modul/parallelism."
+          elif m 'Unsupported class file major version|requires Java [0-9]+|Unsupported Java|incompatible with Java|Could not target platform|invalid source release|Android Gradle plugin requires Java'; then CAT="JDK tidak kompatibel"; CAUSE="Versi JDK tidak cocok dengan Gradle/AGP project."; FIX="Cek detection.txt (AGP, JDK dipilih). Sesuaikan versi AGP/Gradle atau compileOptions project."
+          elif m 'SDK location not found|Failed to find (Build Tools|Target with hash|platform)|Failed to install the following Android SDK|licen[cs]e.*(not been accepted|not accepted)|NDK is not installed|CMake .* was not found'; then CAT="SDK/NDK/CMake tidak ada"; CAUSE="Komponen Android SDK yang dibutuhkan project tidak terpasang atau lisensi belum diterima."; FIX="Pastikan compileSdk/ndkVersion/CMake valid; lihat sdk.log. Preview SDK tidak tersedia di runner."
+          elif m 'status code 40[13]|HTTP/[0-9.]+ 40[13]|403 Forbidden|401 Unauthorized|Received status code 40[13]'; then CAT="HTTP 401/403";  CAUSE="Repository menolak akses (private repo, kredensial hilang, atau repo sudah dimatikan seperti jcenter/bintray).";  FIX="Ganti ke repo yang valid (google, mavenCentral) atau sediakan kredensial lewat GitHub Secrets."
+          elif m 'status code 404|HTTP/[0-9.]+ 404|Could not GET .*404|404 Not Found'; then CAT="HTTP 404";  CAUSE="Artifact/versi dependency tidak ada di repository (versi salah atau repo tidak memuatnya).";  FIX="Periksa koordinat dan versi dependency, serta urutan repositories di settings.gradle/build.gradle."
+          elif grep -qE "$NET_RE" "$ALL" 2>/dev/null; then CAT="Timeout/jaringan repository"; CAUSE="Repository atau services.gradle.org tidak merespons (sudah dicoba ulang 3x untuk tahap resolusi)."; FIX="Jalankan ulang workflow. Jika berulang, cek status repository."
+          elif m 'Could not resolve all (files|dependencies)|Could not find [A-Za-z0-9_.-]+:|Could not resolve [A-Za-z0-9_.-]+:|Plugin .* was not found'; then CAT="Dependency/plugin gagal di-resolve"; CAUSE="Dependency atau plugin tidak ditemukan di repository yang dikonfigurasi."; FIX="Periksa nama, versi, dan repositories (pluginManagement & dependencyResolutionManagement)."
+          elif m 'Manifest merger failed|AndroidManifest\.xml:[0-9]+:[0-9]+.*[Ee]rror|Execution failed for task .*[Pp]rocess.*Manifest'; then CAT="Error manifest"; CAUSE="Konflik atau kesalahan di AndroidManifest.xml (atribut hilang, exported, tools:replace, dll)."; FIX="Baca baris 'Manifest merger failed' dan perbaiki atribut yang disebut."
+          elif m 'AAPT2?|Android resource linking failed|resource .* not found|Execution failed for task .*(process|merge).*Resources'; then CAT="Error resource linking";  CAUSE="Resource (layout/drawable/style/string) hilang atau salah referensi.";  FIX="Cari baris 'error: resource ... not found' di build.log dan lengkapi resource-nya."
+          elif m 'version solving failed|Because .* depends on|pub get failed|Failed to update packages|The current Dart SDK version|requires SDK version|Could not find a file named .pubspec'; then CAT="Error pub / versi SDK Dart"; CAUSE="Resolusi paket pub gagal atau versi Flutter/Dart di runner tidak cocok dengan constraint pubspec.yaml."; FIX="Lihat detection.txt (Dart constraint). Isi payload.flutterVersion (x.y.z) atau patok environment.flutter di pubspec. Workflow tidak mengubah pubspec dan tidak menjalankan pub upgrade/downgrade otomatis."
+          elif m 'lib/.*\.dart:[0-9]+:[0-9]+: Error|Compilation failed|Failed to compile|Target kernel_snapshot failed'; then CAT="Error kompilasi Dart"; CAUSE="Kesalahan di source Dart atau API paket tidak cocok dengan versi Flutter."; FIX="Perbaiki baris 'lib/...dart:L:C: Error' pertama di build.log. Workflow tidak mengubah source dan tidak mengulang error kompilasi."
+          elif m '^e: .*\.kt|Execution failed for task .*[Cc]ompile.*Kotlin|Kotlin: '; then CAT="Error kompilasi Kotlin"; CAUSE="Kesalahan di source Kotlin atau versi Kotlin tidak cocok."; FIX="Perbaiki baris 'e: file.kt:...' pertama. Workflow tidak mengubah source dan tidak mengulang error kompilasi."
+          elif m 'error: .*\.java|Execution failed for task .*[Cc]ompile.*JavaWithJavac|cannot find symbol'; then CAT="Error kompilasi Java"; CAUSE="Kesalahan di source Java."; FIX="Perbaiki baris 'error:' pertama di build.log."
+          elif m 'Keystore was tampered|Failed to read key|keystore password was incorrect|Cannot recover key|Execution failed for task .*(validateSigning|[Ss]ign[A-Z])|apksigner.*(error|fail)|SIGNING_FAILED|SIGNING_TOOL_MISSING'; then CAT="Error signing"; CAUSE="Keystore, alias, atau password salah/tidak ada."; FIX="Periksa 4 GitHub Secrets signing atau storeFile di signingConfigs project."
+          elif m 'APK_NOT_FOUND';                                                    then CAT="APK tidak ditemukan"; CAUSE="Gradle sukses tetapi tidak menghasilkan APK di build/outputs/apk.";   FIX="Pastikan modul aplikasi menghasilkan APK (bukan hanya AAB) dan varian sesuai."
+          elif m 'APK_INVALID';                                                      then CAT="APK tidak valid";     CAUSE="APK ada tetapi gagal pemeriksaan integritas/manifest.";                  FIX="Lihat build.log dan pastikan tidak ada task packaging yang gagal diam-diam."
+          elif m 'WRAPPER_MISSING|ANDROID_DIR_MISSING|PROJECT_NOT_FOUND|ZIP_INVALID|ZIP_DOWNLOAD_FAILED|INPUT_INVALID'; then CAT="Input/sumber project bermasalah"; CAUSE="Struktur sumber build tidak memenuhi syarat (lihat pesan error asli)."; FIX="Perbaiki ZIP/payload sesuai pesan. Workflow tidak menebak path, modul, atau versi Gradle."
+          fi
+          [ "${O_WRAPPER:-}" = "failure" ] && { CAT="Gradle Wrapper gagal validasi"; CAUSE="Checksum gradle-wrapper.jar tidak cocok dengan rilis Gradle resmi (potensi jar termodifikasi/berbahaya)."; FIX="Regenerasi wrapper dengan './gradlew wrapper' dari sumber tepercaya."; }
+
+          # Pesan error asli (tidak disamarkan): blok 'What went wrong' bila ada, jika tidak 15 baris pertama yang cocok
+          ORIG=$(awk '/\* What went wrong:/{f=1;next} /\* Try:/{f=0} f' "$ALL" | head -25)
+          [ -z "$ORIG" ] && ORIG=$(grep -iE 'error|failed|exception|not found|cannot|unable' "$ALL" | head -15)
+          [ -z "$ORIG" ] && ORIG="(tidak ada baris error di log; lihat anotasi error pada run ini)"
+
+          {
+            echo "# Diagnosis kegagalan"
+            echo "- **Tahap gagal:** $STAGE"
+            echo "- **Jenis error:** $CAT"
+            echo "- **Kemungkinan penyebab:** $CAUSE"
+            echo "- **Lokasi log:** artifact \`diagnostics-${JOB_ID_ENV:-<jobId>}\` (build.log, resolve.log, detection.txt, disk-*.txt)"
+            echo "- **Saran perbaikan:** $FIX"
+            echo; echo "## Pesan error asli"; echo '```'; echo "$ORIG"; echo '```'
+          } | tee "$DIAG/failure.md" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "::error title=Gagal di tahap: $STAGE ($CAT)::$(printf '%s' "$CAUSE | $(echo "$ORIG" | head -3)" | oneline 450)"
+          echo "$CAT|$STAGE" > "$DIAG/failure-short.txt"
+
+      - name: "[12/13] Upload diagnostic logs"
+        id: upload_diag
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostics-${{ steps.init.outputs.job_id || github.run_id }}
+          path: |
+            ${{ env.DIAG }}/*.log
+            ${{ env.DIAG }}/*.txt
+            ${{ env.DIAG }}/*.md
+            ${{ steps.detect.outputs.project_dir }}/android/**/build/reports/**
+            !**/local.properties
+            !**/*.jks
+            !**/*.keystore
+            !**/keystore.properties
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # ───────────────────────── 12. BUILD REPORT ─────────────────────────
+      - name: "[13/13] Laporan build"
+        id: report
+        if: always()
+        shell: bash
+        env:
+          JOB_STATUS: ${{ job.status }}
+          APK_NAME: ${{ steps.validate.outputs.apk_name }}
+          APK_SIZE: ${{ steps.validate.outputs.apk_size }}
+          APK_PKG: ${{ steps.validate.outputs.apk_package }}
+          APK_VER: ${{ steps.validate.outputs.apk_version }}
+          APK_SIGNED: ${{ steps.validate.outputs.apk_signed }}
+          VARIANT: ${{ steps.discover.outputs.variant }}
+          BUILD_TYPE: ${{ steps.init.outputs.build_type }}
+          JOB_ID: ${{ steps.init.outputs.job_id }}
+          ART_URL: ${{ steps.upload_apk.outputs.artifact-url }}
+          DIAG_URL: ${{ steps.upload_diag.outputs.artifact-url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          source "$RUNNER_TEMP/lib.sh" 2>/dev/null || true
+          NOW=$(date +%s); START=${BUILD_START:-$NOW}; DUR=$((NOW-START))
+          case "$JOB_STATUS" in success) ICON="✅ SUKSES";; cancelled) ICON="⚠️ DIBATALKAN / runner dihentikan";; *) ICON="❌ GAGAL";; esac
+          {
+            echo "# $ICON — $GITHUB_REPOSITORY"
+            echo
+            echo "| Item | Nilai |"; echo "|---|---|"
+            echo "| Status | $JOB_STATUS |"
+            echo "| Job ID | \`${JOB_ID:-n/a}\` |"
+            echo "| Varian | \`${VARIANT:-$BUILD_TYPE}\` |"
+            echo "| APK | \`${APK_NAME:-—}\` |"
+            [ -n "${APK_SIZE:-}" ] && echo "| Ukuran | $(( APK_SIZE / 1024 )) KB |"
+            [ -n "${APK_PKG:-}" ]  && echo "| Package / versi | \`$APK_PKG\` / \`${APK_VER:-?}\` |"
+            [ -n "${APK_SIGNED:-}" ] && echo "| Tertandatangani | $APK_SIGNED |"
+            echo "| Durasi | $((DUR/60)) mnt $((DUR%60)) dtk |"
+            echo "| Commit / Branch | \`${GITHUB_SHA::7}\` / \`$GITHUB_REF_NAME\` |"
+            echo "| Dimulai | ${BUILD_START_ISO:-?} |"
+            echo "| Run | $RUN_URL |"
+            [ -n "${ART_URL:-}" ]  && echo "| Unduh APK | $ART_URL (artifact \`apk-${JOB_ID}\`) |"
+            [ -n "${DIAG_URL:-}" ] && echo "| Log diagnostik | $DIAG_URL |"
+            if [ "$JOB_STATUS" = "cancelled" ]; then
+              echo; echo "> Job dibatalkan atau runner menerima sinyal shutdown. Ini bukan error build; jalankan ulang."
+            fi
+            if [ -f "$DIAG/failure-short.txt" ]; then echo; echo "**Ringkasan error:** $(cat "$DIAG/failure-short.txt" | tr '|' '—')"; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # ───────────────────────── 13. CLEANUP ─────────────────────────
+      - name: Cleanup aman
+        if: always()
+        shell: bash
+        env:
+          P: ${{ steps.detect.outputs.project_dir }}
+        run: |
+          # Hapus material sensitif yang mungkin tersisa. Tidak ada yang diunggah dari lokasi ini.
+          rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/aligned.apk" "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/project.zip" 2>/dev/null || true
+          [ -n "$P" ] && [ -x "$GITHUB_WORKSPACE/$P/android/gradlew" ] && (cd "$GITHUB_WORKSPACE/$P/android" && ./gradlew --stop >/dev/null 2>&1 || true)
+          rm -rf "$GITHUB_WORKSPACE/_job_project" 2>/dev/null || true
+          echo "Cleanup selesai"
