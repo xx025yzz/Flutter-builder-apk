@@ -1,0 +1,141 @@
+name: Build Flutter APK Super OP (Gen 4)
+
+on:
+  workflow_dispatch:
+    inputs:
+      jobId:
+        description: 'Build Job ID'
+        required: true
+        type: string
+      userId:
+        description: 'User ID'
+        required: true
+        type: string
+      payload:
+        description: 'JSON payload string'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  build-flutter-op:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout runner repo (best effort)
+        uses: actions/checkout@v4
+        continue-on-error: true
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Parse payload & prepare workspace
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gen4_flutter/src_zip" "$RUNNER_TEMP/gen4_flutter/out"
+          cd "$RUNNER_TEMP/gen4_flutter"
+
+          node -e '
+            const fs = require("fs");
+            let parsed = {};
+            try { parsed = JSON.parse(process.env.RAW_PAYLOAD || "{}"); } catch (_) { parsed = {}; }
+            const jobId = String(process.env.JOB_ID || ("job-" + Date.now())).replace(/[^a-zA-Z0-9_-]/g, "_");
+            const zipAssetUrl = parsed.zipAssetUrl ? String(parsed.zipAssetUrl).trim() : "";
+            fs.writeFileSync("meta.json", JSON.stringify({ jobId, zipAssetUrl, parsed }, null, 2));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `job_id=${jobId}\n`);
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `zip_asset_url=${zipAssetUrl}\n`);
+          '
+        env:
+          JOB_ID: ${{ inputs.jobId }}
+          RAW_PAYLOAD: ${{ inputs.payload }}
+
+      - name: Download & extract Flutter ZIP (if provided)
+        shell: bash
+        run: |
+          set -u
+          cd "$RUNNER_TEMP/gen4_flutter"
+          ZIP_URL="${{ steps.prep.outputs.zip_asset_url }}"
+          if [ -n "$ZIP_URL" ]; then
+            for attempt in 1 2 3; do
+              rm -f project.zip
+              curl -fsSL --retry 2 --retry-delay 2 \
+                -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+                -H "Accept: application/octet-stream" \
+                "$ZIP_URL" -o project.zip && break
+              sleep 2
+            done
+
+            if [ -s "project.zip" ]; then
+              python3 -c '
+import zipfile, os
+with zipfile.ZipFile("project.zip", "r") as zf:
+    for m in zf.infolist():
+        name = m.filename.replace("..", "")
+        dst = os.path.abspath(os.path.join("src_zip", name))
+        if not dst.startswith(os.path.abspath("src_zip")):
+            continue
+        if m.is_dir():
+            os.makedirs(dst, exist_ok=True)
+        else:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with zf.open(m) as s, open(dst, "wb") as d:
+                d.write(s.read())
+'
+            fi
+          fi
+
+      - name: Locate or scaffold Flutter project & build APK with fallback
+        shell: bash
+        run: |
+          set -u
+          cd "$RUNNER_TEMP/gen4_flutter"
+
+          PUBSPEC=$(find src_zip -maxdepth 3 -name "pubspec.yaml" 2>/dev/null | head -n 1)
+          if [ -n "$PUBSPEC" ]; then
+            PROJ_DIR=$(dirname "$PUBSPEC")
+          else
+            PROJ_DIR="$RUNNER_TEMP/gen4_flutter/scaffold_app"
+            flutter create --platforms=android "$PROJ_DIR"
+          fi
+
+          cd "$PROJ_DIR"
+          flutter pub get || flutter pub get --no-example || true
+
+          BUILT="false"
+          if flutter build apk --release --no-pub; then
+            BUILT="true"
+          elif flutter build apk --release; then
+            BUILT="true"
+          elif flutter build apk --debug; then
+            BUILT="true"
+          fi
+
+          if [ "$BUILT" != "true" ]; then
+            echo "[ERROR] Flutter APK build failed across all fallbacks"
+            exit 1
+          fi
+
+          APK_FILE=$(find build/app/outputs -name "*.apk" -type f | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "[ERROR] No APK found after Flutter build"
+            exit 1
+          fi
+
+          OUT_APK="$RUNNER_TEMP/gen4_flutter/out/flutter-${{ steps.prep.outputs.job_id }}.apk"
+          cp "$APK_FILE" "$OUT_APK"
+          ls -lh "$OUT_APK"
+
+      - name: Upload Flutter APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ steps.prep.outputs.job_id }}
+          path: ${{ runner.temp }}/gen4_flutter/out/*.apk
+          if-no-files-found: error
+          retention-days: 1
