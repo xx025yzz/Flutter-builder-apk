@@ -1,8 +1,13 @@
 name: Build Flutter APK
 
-# Gen 5 — perubahan utama dari Gen 4:
-#  - [5/13] android-actions/setup-android@v3 diganti bootstrap bash mandiri
-#    (SDK bawaan runner dipakai; cmdline-tools diunduh hanya bila hilang,
+# Gen 6 — rilis produksi (berbasis Gen 5).
+# Perubahan Gen 6 vs Gen 5:
+#  - actions/setup-java@v4 → @v5 (hilangkan deprecation warning Node 20).
+#  - local.properties (sdk.dir) pada folder android/ dibuat otomatis bila
+#    tidak ada; heap Gradle Android di-set bila gradle.properties project
+#    belum mendefinisikannya.
+# Perubahan Gen 5 yang dipertahankan:
+#  - [5/13] Bootstrap SDK mandiri (cmdline-tools hanya diunduh bila hilang,
 #    dengan retry; komponen gagal unduh = warning, bukan kegagalan job).
 #  - Perbaikan precedence `find -o` di langkah deteksi (kurung ).
 # Kontrak dengan worker/githubWorker.js TIDAK BERUBAH:
@@ -279,7 +284,7 @@ jobs:
       # ───────────────────────── 3. JAVA SETUP ─────────────────────────
       - name: "[4/13] Setup JDK (otomatis sesuai AGP)"
         id: java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ steps.detect.outputs.java_version }}
@@ -408,6 +413,7 @@ jobs:
         id: tuning
         env:
           COMPILE_SDK: ${{ steps.detect.outputs.compile_sdk }}
+          P: ${{ steps.detect.outputs.project_dir }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/lib.sh"
@@ -425,6 +431,15 @@ jobs:
           if [[ "$COMPILE_SDK" =~ ^[0-9]+$ ]] && [ "$COMPILE_SDK" -gt 35 ] 2>/dev/null; then
             echo "android.suppressUnsupportedCompileSdk=$COMPILE_SDK" >> "$HOME/.gradle/gradle.properties"
             log "suppressUnsupportedCompileSdk=$COMPILE_SDK ditambahkan."
+          fi
+          # Gen 6: pastikan SDK Android dikenali oleh subproject android/.
+          ANDROID_DIR="$GITHUB_WORKSPACE/$P/android"
+          if [ -d "$ANDROID_DIR" ]; then
+            [ -f "$ANDROID_DIR/local.properties" ] || printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$ANDROID_DIR/local.properties"
+            touch "$ANDROID_DIR/gradle.properties"
+            grep -q '^org.gradle.jvmargs=' "$ANDROID_DIR/gradle.properties" \
+              || echo 'org.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8' >> "$ANDROID_DIR/gradle.properties"
+            log "Konfigurasi android/gradle.properties & local.properties dipastikan ada."
           fi
           log "Gradle user properties ditulis (daemon off, parallel on, heap 3g, timeout HTTP 60 dtk)"
 
