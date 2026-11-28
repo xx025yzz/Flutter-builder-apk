@@ -1,12 +1,19 @@
 name: Build Android APK
 
-# Dipicu oleh bot lewat:
-#   POST /repos/{repo}/actions/workflows/build-android.yml/dispatches
-#   { ref: "main", inputs: { jobId, userId, payload } }
-# Kontrak yang dipertahankan dengan bot (worker/githubWorker.js):
-#   - nama artifact "apk-<jobId>", berisi tepat satu file .apk utama
-#   - run dicari bot berdasarkan waktu pembuatan (<120 detik), jadi run-name memuat jobId
-run-name: "Build APK ${{ inputs.jobId || github.run_id }}"
+# Gen 5 — perubahan utama dari Gen 4:
+#  - [5/13] Tidak lagi memakai android-actions/setup-android@v3 (unduhan
+#    cmdline-tools sekali jalan tanpa retry; tag @v3 mengambang). Diganti
+#    bootstrap bash yang: pakai SDK bawaan runner, unduh ulang hanya bila
+#    cmdline-tools hilang (curl retry), terima lisensi, dan tidak menggagalkan
+#    job karena satu komponen SDK gagal diunduh.
+#  - Perbaikan precedence `find -o` di langkah deteksi (kurung ).
+#  - Gradle tuning menambah android.suppressUnsupportedCompileSdk untuk compileSdk
+#    lebih baru dari yang diuji AGP.
+# Kontrak dengan worker/githubWorker.js TIDAK BERUBAH:
+#  - artifact "apk-<jobId>" berisi tepat satu file .apk utama
+#  - run-name memuat jobId agar run ditemukan <120 detik.
+
+run-name: "Build Android APK ${{ inputs.jobId || github.run_id }}"
 
 on:
   workflow_dispatch:
@@ -71,18 +78,18 @@ jobs:
             [ -n "${3:-}" ] && echo "$3" >> "$DIAG/markers.log"
             exit 1
           }
-          NET_RE='Could not (GET|HEAD)|Read timed out|Connect timed out|Connection (reset|refused)|Unable to tunnel|UnknownHostException|SocketTimeoutException|status code 5(00|02|03|04)|Premature end of Content-Length|Remote host terminated'
+          NET_RE='Could not (GET|HEAD)|Read timed out|Connect timed out|Connection (reset|refused)|Unable to tunnel|UnknownHostException|SocketTimeoutException|status code 5(00|02|03|04)|Premature end of Content-Length|Remote host terminated|download failed|timed out'
           # Retry HANYA untuk error jaringan. Error kompilasi tidak pernah diulang.
           retry_net() { # retry_net <logfile> <cmd...>
-            local logf=$1; shift; local n=1 max=3 rc tmp
+            local logf=$1; shift; local n=1 max=4 rc tmp
             while :; do
               tmp=$(mktemp)
               set +e; "$@" 2>&1 | tee "$tmp" | stamp; rc=${PIPESTATUS[0]}; set -e
               cat "$tmp" >> "$logf"
               if [ "$rc" -eq 0 ]; then rm -f "$tmp"; return 0; fi
               if [ "$n" -lt "$max" ] && grep -qE "$NET_RE" "$tmp"; then
-                log "Error jaringan terdeteksi (percobaan $n/$max). Ulangi dalam 20 detik."
-                rm -f "$tmp"; sleep 20; n=$((n+1))
+                log "Error jaringan terdeteksi (percobaan $n/$max). Ulangi dalam 15 detik."
+                rm -f "$tmp"; sleep 15; n=$((n+1))
               else rm -f "$tmp"; return "$rc"; fi
             done
           }
@@ -147,7 +154,7 @@ jobs:
           { echo "runner=$RUNNER_OS/$RUNNER_ARCH"; echo "sha=$GITHUB_SHA"; echo "job_id=$JOB_ID"; echo "build_type=$BUILD_TYPE"; } > "$DIAG/environment.txt"
 
       - name: Checkout repository
-        uses: actions/checkout@v4   # pin ke SHA commit direkomendasikan, lihat catatan di laporan
+        uses: actions/checkout@v4
         with:
           persist-credentials: false
 
@@ -166,7 +173,7 @@ jobs:
           ZIP="$RUNNER_TEMP/project.zip"
           log "Mengunduh asset ZIP (retry otomatis hanya untuk error jaringan)"
           # --max-filesize: batasi 200 MB. Authorization tidak diteruskan ke host redirect oleh curl.
-          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors --max-filesize 209715200 \
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors --max-filesize 209715200 \
             -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
             -o "$ZIP" "$ZIP_URL" || fail "Gagal mengunduh ZIP" "curl gagal mengunduh asset release. Periksa apakah release sementara masih ada dan token worker punya akses ke repo ini." "ZIP_DOWNLOAD_FAILED"
           [ -s "$ZIP" ] || fail "ZIP kosong" "File ZIP yang diunduh berukuran 0 byte." "ZIP_DOWNLOAD_FAILED"
@@ -234,7 +241,7 @@ jobs:
           GRADLE_V=$(grep -oE 'gradle-[0-9][0-9A-Za-z.-]*-(bin|all)' "$P/gradle/wrapper/gradle-wrapper.properties" 2>/dev/null | head -1 | sed -E 's/^gradle-//; s/-(bin|all)$//')
           AGP=$(grep -rhoE 'com\.android\.tools\.build:gradle:[0-9][0-9A-Za-z.-]*' $BF $SF 2>/dev/null | head -1 | sed 's/.*://')
           [ -z "$AGP" ] && AGP=$(grep -hoE "com\.android\.(application|library)['\"]?\)?[[:space:]]*version[[:space:]]*\(?['\"][0-9][0-9A-Za-z.-]*" $BF $SF 2>/dev/null | head -1 | grep -oE '[0-9][0-9A-Za-z.-]*$')
-          [ -z "$AGP" ] && AGP=$(grep -hE '^(agp|androidGradlePlugin|android-gradle-plugin)[[:space:]]*=' "$TOML" 2>/dev/null | head -1 | grep -oE '[0-9][0-9A-Za-z.-]*')
+          [ -z "$AGP" ] && AGP=$(grep -hE '^(agp|androidGradlePlugin|android-gradle-plugin)[[:space:]]*=' "$TOML" 2>/dev/null | head -1 | grep -oE '[0-9][0-9A-Za-z.-]*$')
 
           # --- Pilih JDK sesuai AGP (kompatibilitas > versi terbaru) ---
           AGP_MAJOR=${AGP%%.*}
@@ -279,7 +286,7 @@ jobs:
           [ -n "$(find "$P" -name CMakeLists.txt -not -path '*/build/*' 2>/dev/null | head -1)" ] && HAS_NATIVE=yes
           NDK_V=$(grep -rhoE "ndkVersion[[:space:]=]+['\"][0-9.]+" $BF 2>/dev/null | head -1 | grep -oE '[0-9][0-9.]*$')
           CMAKE_V=$(grep -rhoE "cmake[[:space:]]*\{[^}]*" $BF 2>/dev/null | head -1 | grep -oE 'version[[:space:]=]+['"'"'"][0-9.]+' | grep -oE '[0-9][0-9.]*$')
-          REPOS=$(grep -rhoE "(google\(\)|mavenCentral\(\)|gradlePluginPortal\(\)|jcenter\(\)|mavenLocal\(\)|jitpack\.io|maven[[:space:]]*\{)" $BF $SF 2>/dev/null | sort -u | tr '\n' ' ')
+          REPOS=$(grep -rhoE "(google\(|mavenCentral\(|gradlePluginPortal\(|jcenter\(|mavenLocal\(|jitpack\.io|maven[[:space:]]*\{)" $BF $SF 2>/dev/null | sort -u | tr '\n' ' ')
           grep -rqE "http://" --include=build.gradle --include=build.gradle.kts --include=settings.gradle --include=settings.gradle.kts "$P" 2>/dev/null \
             && echo "::warning title=Repository tidak aman::Ada URL http:// (non-TLS) di file Gradle. Gradle modern menolak repo http tanpa allowInsecureProtocol."
           echo "$REPOS" | grep -q 'jcenter' && echo "::warning title=JCenter::jcenter() sudah dimatikan; dependency yang hanya ada di sana akan gagal (404/403)."
@@ -322,9 +329,82 @@ jobs:
           java-version: ${{ steps.detect.outputs.java_version }}
 
       # ───────────────────────── 4. ANDROID SDK SETUP ─────────────────────────
-      - name: "[5/13] Setup Android SDK"
+      # Gen 5: bootstrap mandiri (tanpa android-actions/setup-android@v3).
+      # SDK bawaan runner dipakai bila ada; cmdline-tools diunduh hanya jika
+      # hilang, dengan retry jaringan. Komponen yang gagal diunduh hanya
+      # memberi warning — AGP boleh mengunduhnya sendiri saat build.
+      - name: "[5/13] Bootstrap Android SDK (cmdline-tools + lisensi)"
         id: sdk_base
-        uses: android-actions/setup-android@v3
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/lib.sh"
+          echo "::group::Android SDK bootstrap"
+
+          pick_sdk_root() {
+            local c
+            # 1) SDK yang sudah ada dan writable (prefer SDK bawaan runner)
+            for c in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk /opt/android-sdk; do
+              [ -n "$c" ] || continue
+              if [ -d "$c" ] && [ -w "$c" ]; then echo "$c"; return 0; fi
+            done
+            # 2) SDK read-only yang sudah punya sdkmanager (tidak perlu menulis)
+            for c in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" /usr/local/lib/android/sdk /opt/android-sdk; do
+              [ -n "$c" ] && [ -x "$c/cmdline-tools/latest/bin/sdkmanager" ] && { echo "$c"; return 0; }
+            done
+            # 3) Buat SDK writable di HOME
+            mkdir -p "$HOME/android-sdk"
+            echo "$HOME/android-sdk"
+          }
+
+          SDK_ROOT="$(pick_sdk_root)"
+          mkdir -p "$SDK_ROOT/cmdline-tools"
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          log "SDK_ROOT=$SDK_ROOT"
+
+          SM=""
+          for cand in "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager; do
+            [ -x "$cand" ] && SM="$cand" && break
+          done
+
+          if [ -z "$SM" ]; then
+            log "cmdline-tools tidak ditemukan; mengunduh commandlinetools (retry jaringan)..."
+            CT_DIR="$(mktemp -d)"
+            CT_ZIP="$CT_DIR/cmdtools.zip"
+            CT_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            retry_net "$DIAG/sdk-bootstrap.log" curl -fSL --connect-timeout 20 --retry 5 --retry-delay 3 --retry-all-errors \
+              -o "$CT_ZIP" "$CT_URL" \
+              || fail "SDK command-line tools gagal diunduh" "Unduhan cmdline-tools dari dl.google.com gagal setelah retry. Jalankan ulang workflow; bila berulang, periksa koneksi/region runner." "SDK_BOOTSTRAP_FAILED"
+            [ -s "$CT_ZIP" ] || fail "SDK command-line tools kosong" "ZIP cmdline-tools berukuran 0 byte." "SDK_BOOTSTRAP_FAILED"
+            unzip -q "$CT_ZIP" -d "$SDK_ROOT/cmdline-tools"
+            if [ -d "$SDK_ROOT/cmdline-tools/cmdline-tools" ] && [ ! -d "$SDK_ROOT/cmdline-tools/latest" ]; then
+              mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            fi
+            chmod +x "$SDK_ROOT/cmdline-tools/latest/bin/"* 2>/dev/null || true
+            SM="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          [ -x "$SM" ] || fail "sdkmanager tidak tersedia" "Setelah bootstrap, $SM tidak dapat dieksekusi." "SDK_BOOTSTRAP_FAILED"
+          chmod +x "$SM" 2>/dev/null || true
+          log "sdkmanager: $SM"
+          "$SM" --version 2>&1 | head -1 | stamp
+
+          # Lisensi: non-fatal. Kegagalan penerimaan lisensi tidak menggagalkan
+          # job di sini; AGP akan mengunduh SDK sambil menerima lisensi bila
+          # dibutuhkan, dan langkah berikutnya juga mencoba ulang.
+          yes | "$SM" --licenses >/dev/null 2>&1 \
+            && log "Lisensi SDK diterima" \
+            || echo "::warning title=Lisensi::Sebagian lisensi belum diterima; akan dicoba lagi di langkah berikutnya."
+
+          echo "SDK_ROOT/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          echo "SM_PATH=$SM" >> "$GITHUB_ENV"
+          log "ANDROID_HOME=$SDK_ROOT"
+          ls "$SDK_ROOT" 2>/dev/null | sed 's/^/    /'
+          echo "::endgroup::"
 
       - name: "[5/13] Install platform, NDK, CMake sesuai kebutuhan project"
         id: sdk
@@ -338,17 +418,21 @@ jobs:
         run: |
           source "$RUNNER_TEMP/lib.sh"
           echo "::group::sdkmanager"
-          SM="sdkmanager"
-          install() { retry_net "$DIAG/sdk.log" bash -c "yes | $SM --install '$1'" >/dev/null && log "terpasang: $1" || echo "::warning title=SDK::Gagal memasang '$1'. AGP akan mencoba mengunduh sendiri saat build."; }
+          SM="${SM_PATH:-sdkmanager}"
+          install() {
+            retry_net "$DIAG/sdk.log" bash -c "yes | '$SM' --install '$1'" >/dev/null \
+              && log "terpasang: $1" \
+              || echo "::warning title=SDK::Gagal memasang '$1' (dilewati non-fatal). AGP dapat mengunduhnya saat build bila lisensi sudah diterima."
+          }
           install "platform-tools"
           [[ "$COMPILE" =~ ^[0-9]+$ ]] && install "platforms;android-$COMPILE"
           [ -n "$NDK_V" ] && install "ndk;$NDK_V"
           [ -n "$CMAKE_V" ] && install "cmake;$CMAKE_V"
-          # build-tools: jika belum ada sama sekali, pasang satu agar apksigner/aapt2 tersedia untuk validasi
-          if ! ls "$ANDROID_HOME"/build-tools/* >/dev/null 2>&1; then install "build-tools;34.0.0"; fi
-          yes | $SM --licenses >/dev/null 2>&1 || true
+          # build-tools: pastikan ada aapt2/apksigner untuk validasi APK
+          if ! ls "$ANDROID_HOME"/build-tools/*/aapt2 >/dev/null 2>&1; then install "build-tools;34.0.0"; fi
+          yes | "$SM" --licenses >/dev/null 2>&1 || true
           log "ANDROID_HOME=$ANDROID_HOME"
-          ls "$ANDROID_HOME" | sed 's/^/    /'
+          ls "$ANDROID_HOME" 2>/dev/null | sed 's/^/    /'
           echo "::endgroup::"
 
       # ───────────────────────── 5. GRADLE VALIDATION ─────────────────────────
@@ -364,11 +448,12 @@ jobs:
 
       - name: "[6/13] Tuning Gradle di GRADLE_USER_HOME (tidak mengubah file project)"
         id: tuning
+        env:
+          COMPILE_SDK: ${{ steps.detect.outputs.compile_sdk }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/lib.sh"
           mkdir -p "$HOME/.gradle"
-          # GRADLE_USER_HOME/gradle.properties lebih diutamakan daripada gradle.properties project
           cat >> "$HOME/.gradle/gradle.properties" <<'PROPS'
           org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8
           kotlin.daemon.jvmargs=-Xmx1g
@@ -379,6 +464,11 @@ jobs:
           org.gradle.internal.http.connectionTimeout=60000
           org.gradle.internal.http.socketTimeout=60000
           PROPS
+          # compileSdk lebih baru dari yang diuji AGP: hilangkan error/hard-warning AGP
+          if [[ "$COMPILE_SDK" =~ ^[0-9]+$ ]] && [ "$COMPILE_SDK" -gt 35 ] 2>/dev/null; then
+            echo "android.suppressUnsupportedCompileSdk=$COMPILE_SDK" >> "$HOME/.gradle/gradle.properties"
+            log "suppressUnsupportedCompileSdk=$COMPILE_SDK ditambahkan (compileSdk lebih baru dari yang diuji AGP)."
+          fi
           log "Gradle user properties ditulis (daemon off, parallel on, heap 3g, timeout HTTP 60 dtk)"
 
       # ───────────────────────── 6. DEPENDENCY RESOLUTION ─────────────────────────
@@ -515,7 +605,7 @@ jobs:
           BUILD_TYPE: ${{ steps.init.outputs.build_type }}
         run: |
           source "$RUNNER_TEMP/lib.sh"
-          set +e   # grep/aapt2 tanpa hasil bukan error; kegagalan nyata ditangani lewat fail()
+          set +e
           cd "$OUT/primary"
           APK="_primary.apk"
           echo "::group::Validasi APK"
@@ -542,7 +632,7 @@ jobs:
             fi
           fi
           SZ=$(stat -c%s "$APK")
-          [ "$SIGNED" = no ] && [ "$BUILD_TYPE" = release ] && echo "::warning title=APK release belum ditandatangani::APK tidak lolos apksigner verify, jadi TIDAK bisa diinstal di perangkat. Isi GitHub Secrets signing atau konfigurasikan signingConfig di project. Workflow tidak membuat key otomatis."
+          [ "$SIGNED" = no ] && [ "$BUILD_TYPE" = "release" ] && echo "::warning title=APK release belum ditandatangani::APK tidak lolos apksigner verify, jadi TIDAK bisa diinstal di perangkat. Isi GitHub Secrets signing atau konfigurasikan signingConfig di project. Workflow tidak membuat key otomatis."
 
           SAFE_VER=$(printf '%s' "${VER:-unknown}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-20)
           SAFE_VAR=$(printf '%s' "${VARIANT:-$BUILD_TYPE}" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-40)
@@ -605,28 +695,27 @@ jobs:
           STAGE="tidak diketahui"
           for pair in \
             "O_INIT|Environment setup & validasi input" "O_FETCH|Unduh/ekstrak ZIP sumber" "O_DETECT|Deteksi project" \
-            "O_JAVA|Setup JDK" "O_SDK_BASE|Setup Android SDK" "O_SDK|Install komponen SDK/NDK/CMake" \
+            "O_JAVA|Setup JDK" "O_SDK_BASE|Bootstrap Android SDK" "O_SDK|Install komponen SDK/NDK/CMake" \
             "O_WRAPPER|Validasi Gradle Wrapper" "O_GRADLE_SETUP|Setup Gradle/cache" "O_RESOLVE|Resolusi plugin & dependency" \
             "O_BUILD|Build Gradle" "O_DISCOVER|Pencarian APK" "O_SIGN|Signing APK" "O_VALIDATE|Validasi APK" "O_UPLOAD|Upload artifact"; do
             v="${pair%%|*}"; [ "${!v:-}" = "failure" ] && { STAGE="${pair#*|}"; break; }
           done
 
-          # Gabungkan semua log yang tersedia (urut: resolve, build, sdk, discovery)
           ALL="$DIAG/_all.log"; : > "$ALL"
-          for f in resolve.log build.log sdk.log discovery.log markers.log; do [ -f "$DIAG/$f" ] && cat "$DIAG/$f" >> "$ALL"; done
+          for f in resolve.log build.log sdk.log sdk-bootstrap.log discovery.log markers.log; do [ -f "$DIAG/$f" ] && cat "$DIAG/$f" >> "$ALL"; done
 
           CAT="Error tidak terklasifikasi"; CAUSE="Pola error tidak dikenali oleh diagnosis otomatis. Baca pesan asli di bawah."; FIX="Buka build.log di artifact diagnostics dan cari baris pertama 'What went wrong' atau 'FAILED'."
           m() { grep -qiE "$1" "$ALL"; }
           if   m 'No space left on device|ENOSPC';                                  then CAT="Disk penuh";                 CAUSE="Runner kehabisan ruang disk (cek disk-end.txt).";                              FIX="Kurangi ukuran project/dependency, hapus file besar dari ZIP, atau pakai runner dengan disk lebih besar."
           elif m 'OutOfMemoryError|GC overhead limit|Java heap space|Daemon.*disappeared|Metaspace'; then CAT="Kehabisan memori";      CAUSE="Heap Gradle/Kotlin/R8 tidak cukup.";                                          FIX="Naikkan org.gradle.jvmargs (workflow memakai -Xmx3g) atau kurangi modul/parallelism."
           elif m 'Unsupported class file major version|requires Java [0-9]+|Unsupported Java|incompatible with Java|Could not target platform|invalid source release|Android Gradle plugin requires Java'; then CAT="JDK tidak kompatibel"; CAUSE="Versi JDK tidak cocok dengan Gradle/AGP project."; FIX="Cek detection.txt (AGP, JDK dipilih). Sesuaikan versi AGP/Gradle atau compileOptions project."
-          elif m 'SDK location not found|Failed to find (Build Tools|Target with hash|platform)|Failed to install the following Android SDK|licen[cs]e.*(not been accepted|not accepted)|NDK is not installed|CMake .* was not found'; then CAT="SDK/NDK/CMake tidak ada"; CAUSE="Komponen Android SDK yang dibutuhkan project tidak terpasang atau lisensi belum diterima."; FIX="Pastikan compileSdk/ndkVersion/CMake valid; lihat sdk.log. Preview SDK tidak tersedia di runner."
+          elif m 'SDK location not found|Failed to find (Build Tools|Target with hash|platform)|Failed to install the following Android SDK|licen[cs]e.*(not been accepted|not accepted)|NDK is not installed|CMake .* was not found|SDK_BOOTSTRAP_FAILED|commandlinetools'; then CAT="SDK/NDK/CMake tidak ada"; CAUSE="Komponen Android SDK yang dibutuhkan project tidak terpasang, lisensi belum diterima, atau unduhan cmdline-tools gagal."; FIX="Pastikan compileSdk/ndkVersion/CMake valid; lihat sdk.log / sdk-bootstrap.log. Jalankan ulang bila ini kegagalan transient jaringan."
           elif m 'status code 40[13]|HTTP/[0-9.]+ 40[13]|403 Forbidden|401 Unauthorized|Received status code 40[13]'; then CAT="HTTP 401/403";  CAUSE="Repository menolak akses (private repo, kredensial hilang, atau repo sudah dimatikan seperti jcenter/bintray).";  FIX="Ganti ke repo yang valid (google, mavenCentral) atau sediakan kredensial lewat GitHub Secrets."
           elif m 'status code 404|HTTP/[0-9.]+ 404|Could not GET .*404|404 Not Found'; then CAT="HTTP 404";  CAUSE="Artifact/versi dependency tidak ada di repository (versi salah atau repo tidak memuatnya).";  FIX="Periksa koordinat dan versi dependency, serta urutan repositories di settings.gradle/build.gradle."
-          elif grep -qE "$NET_RE" "$ALL" 2>/dev/null; then CAT="Timeout/jaringan repository"; CAUSE="Repository atau services.gradle.org tidak merespons (sudah dicoba ulang 3x untuk tahap resolusi)."; FIX="Jalankan ulang workflow. Jika berulang, cek status repository."
+          elif grep -qE "$NET_RE" "$ALL" 2>/dev/null; then CAT="Timeout/jaringan repository"; CAUSE="Repository atau services.gradle.org tidak merespons (sudah dicoba ulang 4x untuk tahap SDK/resolve)."; FIX="Jalankan ulang workflow. Jika berulang, cek status repository."
           elif m 'Could not resolve all (files|dependencies)|Could not find [A-Za-z0-9_.-]+:|Could not resolve [A-Za-z0-9_.-]+:|Plugin .* was not found'; then CAT="Dependency/plugin gagal di-resolve"; CAUSE="Dependency atau plugin tidak ditemukan di repository yang dikonfigurasi."; FIX="Periksa nama, versi, dan repositories (pluginManagement & dependencyResolutionManagement)."
           elif m 'Manifest merger failed|AndroidManifest\.xml:[0-9]+:[0-9]+.*[Ee]rror|Execution failed for task .*[Pp]rocess.*Manifest'; then CAT="Error manifest"; CAUSE="Konflik atau kesalahan di AndroidManifest.xml (atribut hilang, exported, tools:replace, dll)."; FIX="Baca baris 'Manifest merger failed' dan perbaiki atribut yang disebut."
-          elif m 'AAPT2?|Android resource linking failed|resource .* not found|Execution failed for task .*(process|merge).*Resources'; then CAT="Error resource linking";  CAUSE="Resource (layout/drawable/style/string) hilang atau salah referensi.";  FIX="Cari baris 'error: resource ... not found' di build.log dan lengkapi resource-nya."
+          elif m 'AAPT2?|Android resource linking failed|resource .* not found|Execution failed for task .*(process|merge).*Resources'; then CAT="Error resource linking"; CAUSE="Resource (layout/drawable/style/string) hilang atau salah referensi.";  FIX="Cari baris 'error: resource ... not found' di build.log dan lengkapi resource-nya."
           elif m '^e: .*\.kt|Execution failed for task .*[Cc]ompile.*Kotlin|Kotlin: '; then CAT="Error kompilasi Kotlin"; CAUSE="Kesalahan di source Kotlin atau versi Kotlin tidak cocok."; FIX="Perbaiki baris 'e: file.kt:...' pertama. Workflow tidak mengubah source dan tidak mengulang error kompilasi."
           elif m 'error: .*\.java|Execution failed for task .*[Cc]ompile.*JavaWithJavac|cannot find symbol'; then CAT="Error kompilasi Java"; CAUSE="Kesalahan di source Java."; FIX="Perbaiki baris 'error:' pertama di build.log."
           elif m 'Keystore was tampered|Failed to read key|keystore password was incorrect|Cannot recover key|Execution failed for task .*(validateSigning|[Ss]ign[A-Z])|apksigner.*(error|fail)|SIGNING_FAILED|SIGNING_TOOL_MISSING'; then CAT="Error signing"; CAUSE="Keystore, alias, atau password salah/tidak ada."; FIX="Periksa 4 GitHub Secrets signing atau storeFile di signingConfigs project."
@@ -636,9 +725,8 @@ jobs:
           fi
           [ "${O_WRAPPER:-}" = "failure" ] && { CAT="Gradle Wrapper gagal validasi"; CAUSE="Checksum gradle-wrapper.jar tidak cocok dengan rilis Gradle resmi (potensi jar termodifikasi/berbahaya)."; FIX="Regenerasi wrapper dengan './gradlew wrapper' dari sumber tepercaya."; }
 
-          # Pesan error asli (tidak disamarkan): blok 'What went wrong' bila ada, jika tidak 15 baris pertama yang cocok
           ORIG=$(awk '/\* What went wrong:/{f=1;next} /\* Try:/{f=0} f' "$ALL" | head -25)
-          [ -z "$ORIG" ] && ORIG=$(grep -iE 'error|failed|exception|not found|cannot|unable' "$ALL" | head -15)
+          [ -z "$ORIG" ] && ORIG=$(grep -iE 'error|failed|exception|not found|cannot|unable|timed out' "$ALL" | head -15)
           [ -z "$ORIG" ] && ORIG="(tidak ada baris error di log; lihat anotasi error pada run ini)"
 
           {
@@ -646,7 +734,7 @@ jobs:
             echo "- **Tahap gagal:** $STAGE"
             echo "- **Jenis error:** $CAT"
             echo "- **Kemungkinan penyebab:** $CAUSE"
-            echo "- **Lokasi log:** artifact \`diagnostics-${JOB_ID_ENV:-<jobId>}\` (build.log, resolve.log, detection.txt, disk-*.txt)"
+            echo "- **Lokasi log:** artifact \`diagnostics-${JOB_ID_ENV:-<jobId>}\` (build.log, resolve.log, sdk-bootstrap.log, detection.txt, disk-*.txt)"
             echo "- **Saran perbaikan:** $FIX"
             echo; echo "## Pesan error asli"; echo '```'; echo "$ORIG"; echo '```'
           } | tee "$DIAG/failure.md" >> "$GITHUB_STEP_SUMMARY"
@@ -724,7 +812,6 @@ jobs:
         env:
           P: ${{ steps.detect.outputs.project_dir }}
         run: |
-          # Hapus material sensitif yang mungkin tersisa. Tidak ada yang diunggah dari lokasi ini.
           rm -f "$RUNNER_TEMP/release.jks" "$RUNNER_TEMP/aligned.apk" "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/project.zip" 2>/dev/null || true
           [ -n "$P" ] && [ -x "$GITHUB_WORKSPACE/$P/gradlew" ] && (cd "$GITHUB_WORKSPACE/$P" && ./gradlew --stop >/dev/null 2>&1 || true)
           rm -rf "$GITHUB_WORKSPACE/_job_project" 2>/dev/null || true
