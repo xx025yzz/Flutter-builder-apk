@@ -1,14 +1,21 @@
 name: Build Android APK
 
-# Gen 5 — perubahan utama dari Gen 4:
-#  - [5/13] Tidak lagi memakai android-actions/setup-android@v3 (unduhan
-#    cmdline-tools sekali jalan tanpa retry; tag @v3 mengambang). Diganti
-#    bootstrap bash yang: pakai SDK bawaan runner, unduh ulang hanya bila
-#    cmdline-tools hilang (curl retry), terima lisensi, dan tidak menggagalkan
-#    job karena satu komponen SDK gagal diunduh.
+# Gen 6 — rilis produksi (berbasis Gen 5, sudah diuji assembleDebug &
+# assembleRelease lokal dengan JDK 17 + AGP 8.7.3 + Gradle 8.14.3).
+# Perubahan Gen 6 vs Gen 5:
+#  - actions/setup-java@v4 dipindah ke @v5 (hilangkan deprecation warning Node 20).
+#  - local.properties (sdk.dir) dibuat otomatis bila tidak ada, sehingga
+#    konfigurasi SDK tidak bergantung pada isi project ZIP.
+#  - Perintah gradlew membawa -Dorg.gradle.jvmargs eksplisit; properti jvmargs
+#    kecil di project lama (mis. -Xmx512m dari template Termux) tidak lagi
+#    menimpa heap runner.
+#  - Template native yang dikirim bot dibersihkan (lihat bundle Gen 6):
+#    tanpa classpath Kotlin legacy, tanpa kunci Termux, tanpa uses-sdk di manifest.
+# Perubahan Gen 5 yang dipertahankan:
+#  - [5/13] Bootstrap SDK mandiri dengan curl retry; komponen gagal-unduh
+#    bersifat warning, bukan kegagalan langsung.
 #  - Perbaikan precedence `find -o` di langkah deteksi (kurung ).
-#  - Gradle tuning menambah android.suppressUnsupportedCompileSdk untuk compileSdk
-#    lebih baru dari yang diuji AGP.
+#  - android.suppressUnsupportedCompileSdk untuk compileSdk > 35.
 # Kontrak dengan worker/githubWorker.js TIDAK BERUBAH:
 #  - artifact "apk-<jobId>" berisi tepat satu file .apk utama
 #  - run-name memuat jobId agar run ditemukan <120 detik.
@@ -323,7 +330,7 @@ jobs:
       # ───────────────────────── 3. JAVA SETUP ─────────────────────────
       - name: "[4/13] Setup JDK (otomatis sesuai AGP)"
         id: java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: ${{ steps.detect.outputs.java_version }}
@@ -450,6 +457,7 @@ jobs:
         id: tuning
         env:
           COMPILE_SDK: ${{ steps.detect.outputs.compile_sdk }}
+          P: ${{ steps.detect.outputs.project_dir }}
         shell: bash
         run: |
           source "$RUNNER_TEMP/lib.sh"
@@ -469,6 +477,12 @@ jobs:
             echo "android.suppressUnsupportedCompileSdk=$COMPILE_SDK" >> "$HOME/.gradle/gradle.properties"
             log "suppressUnsupportedCompileSdk=$COMPILE_SDK ditambahkan (compileSdk lebih baru dari yang diuji AGP)."
           fi
+          # Gen 6: pastikan sdk.dir dikenali. ANDROID_HOME sudah di-set langkah SDK;
+          # local.properties hanya dibuat bila project tidak membawanya sendiri.
+          if [ -n "$P" ] && [ ! -f "$GITHUB_WORKSPACE/$P/local.properties" ]; then
+            printf 'sdk.dir=%s\n' "$ANDROID_HOME" > "$GITHUB_WORKSPACE/$P/local.properties"
+            log "local.properties dibuat (sdk.dir=$ANDROID_HOME)"
+          fi
           log "Gradle user properties ditulis (daemon off, parallel on, heap 3g, timeout HTTP 60 dtk)"
 
       # ───────────────────────── 6. DEPENDENCY RESOLUTION ─────────────────────────
@@ -481,10 +495,47 @@ jobs:
         run: |
           source "$RUNNER_TEMP/lib.sh"
           cd "$GITHUB_WORKSPACE/$P"
-          echo "::group::gradlew --version & help"
           : > "$DIAG/resolve.log"
-          retry_net "$DIAG/resolve.log" ./gradlew --no-daemon --console=plain --stacktrace help
+
+          # Konteks konfigurasi direkam untuk diagnosa (bukan rahasia)
+          {
+            echo "## detection.txt"; cat "$DIAG/detection.txt" 2>/dev/null
+            echo; echo "## gradle-wrapper.properties"; cat gradle/wrapper/gradle-wrapper.properties 2>/dev/null
+            echo; echo "## settings.gradle(.kts)"; cat settings.gradle* 2>/dev/null
+            echo; echo "## root build.gradle(.kts)"; cat build.gradle* 2>/dev/null
+            for f in $(find . -maxdepth 3 \( -name 'build.gradle' -o -name 'build.gradle.kts' \) -not -path '*/build/*' 2>/dev/null | sort | head -5); do
+              echo; echo "## $f"; sed -n '1,120p' "$f"
+            done
+          } | tee "$DIAG/project-config.txt"
+
+          echo "::group::gradlew --version (unduh distribusi Gradle)"
+          retry_net "$DIAG/resolve.log" ./gradlew --no-daemon --console=plain --version
+          RC_VER=$?
           echo "::endgroup::"
+
+          if [ "$RC_VER" -ne 0 ]; then
+            { echo "# Gagal pada distribusi Gradle (wrapper)"; echo '```'; tail -80 "$DIAG/resolve.log"; echo '```'; } | tee "$DIAG/failure-context.md" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Distribusi Gradle gagal::Periksa distributionUrl di gradle/wrapper/gradle-wrapper.properties (versi resmi di services.gradle.org) dan koneksi runner."
+            exit "$RC_VER"
+          fi
+
+          echo "::group::gradlew help (resolusi plugin & dependency buildscript)"
+          # Gen 6: -Dorg.gradle.jvmargs eksplisit menang atas jvmargs kecil di
+          # gradle.properties project lama (mis. -Xmx512m sisa setelan Termux).
+          retry_net "$DIAG/resolve.log" ./gradlew --no-daemon --console=plain --stacktrace \
+            "-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" help
+          RC=$?
+          echo "::endgroup::"
+
+          if [ "$RC" -ne 0 ]; then
+            {
+              echo "# Resolusi plugin/dependency gagal (rc=$RC)"
+              echo; echo "## Konfigurasi project"; echo '```'; cat "$DIAG/project-config.txt"; echo '```'
+              echo; echo "## 120 baris terakhir resolve.log"; echo '```'; tail -120 "$DIAG/resolve.log"; echo '```'
+            } | tee "$DIAG/failure-context.md" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Resolusi plugin/dependency gagal::Lihat konfigurasi project & resolve.log di Step Summary run ini."
+            exit "$RC"
+          fi
 
       # ───────────────────────── 7. BUILD EXECUTION ─────────────────────────
       - name: "[8/13] Build Gradle"
@@ -501,7 +552,8 @@ jobs:
           log "Menjalankan: ./gradlew $TASK"
           echo "::group::Gradle $TASK"
           set +e
-          ./gradlew --no-daemon --console=plain --stacktrace "$TASK" 2>&1 | tee "$DIAG/build.log" | stamp
+          ./gradlew --no-daemon --console=plain --stacktrace \
+            "-Dorg.gradle.jvmargs=-Xmx2g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" "$TASK" 2>&1 | tee "$DIAG/build.log" | stamp
           RC=${PIPESTATUS[0]}
           set -e
           echo "::endgroup::"
@@ -709,11 +761,12 @@ jobs:
           if   m 'No space left on device|ENOSPC';                                  then CAT="Disk penuh";                 CAUSE="Runner kehabisan ruang disk (cek disk-end.txt).";                              FIX="Kurangi ukuran project/dependency, hapus file besar dari ZIP, atau pakai runner dengan disk lebih besar."
           elif m 'OutOfMemoryError|GC overhead limit|Java heap space|Daemon.*disappeared|Metaspace'; then CAT="Kehabisan memori";      CAUSE="Heap Gradle/Kotlin/R8 tidak cukup.";                                          FIX="Naikkan org.gradle.jvmargs (workflow memakai -Xmx3g) atau kurangi modul/parallelism."
           elif m 'Unsupported class file major version|requires Java [0-9]+|Unsupported Java|incompatible with Java|Could not target platform|invalid source release|Android Gradle plugin requires Java'; then CAT="JDK tidak kompatibel"; CAUSE="Versi JDK tidak cocok dengan Gradle/AGP project."; FIX="Cek detection.txt (AGP, JDK dipilih). Sesuaikan versi AGP/Gradle atau compileOptions project."
+          elif m 'Minimum supported Gradle version|Gradle .* requires Gradle|distributionUrl|Could not (fetch|download) (the )?Gradle|gradle-[0-9][0-9A-Za-z.-]*-(bin|all)\.zip|invalid or unsupported wrapper'; then CAT="Versi Gradle/wrapper tidak cocok"; CAUSE="Versi Gradle pada wrapper lebih lama dari yang diminta AGP, atau distributionUrl salah/tak bisa diunduh."; FIX="Cek gradle/wrapper/gradle-wrapper.properties; pakai versi Gradle resmi yang kompatibel dgn AGP (AGP 8.7.x → Gradle 8.9+). Lihat project-config.txt di diagnostics."
           elif m 'SDK location not found|Failed to find (Build Tools|Target with hash|platform)|Failed to install the following Android SDK|licen[cs]e.*(not been accepted|not accepted)|NDK is not installed|CMake .* was not found|SDK_BOOTSTRAP_FAILED|commandlinetools'; then CAT="SDK/NDK/CMake tidak ada"; CAUSE="Komponen Android SDK yang dibutuhkan project tidak terpasang, lisensi belum diterima, atau unduhan cmdline-tools gagal."; FIX="Pastikan compileSdk/ndkVersion/CMake valid; lihat sdk.log / sdk-bootstrap.log. Jalankan ulang bila ini kegagalan transient jaringan."
           elif m 'status code 40[13]|HTTP/[0-9.]+ 40[13]|403 Forbidden|401 Unauthorized|Received status code 40[13]'; then CAT="HTTP 401/403";  CAUSE="Repository menolak akses (private repo, kredensial hilang, atau repo sudah dimatikan seperti jcenter/bintray).";  FIX="Ganti ke repo yang valid (google, mavenCentral) atau sediakan kredensial lewat GitHub Secrets."
           elif m 'status code 404|HTTP/[0-9.]+ 404|Could not GET .*404|404 Not Found'; then CAT="HTTP 404";  CAUSE="Artifact/versi dependency tidak ada di repository (versi salah atau repo tidak memuatnya).";  FIX="Periksa koordinat dan versi dependency, serta urutan repositories di settings.gradle/build.gradle."
           elif grep -qE "$NET_RE" "$ALL" 2>/dev/null; then CAT="Timeout/jaringan repository"; CAUSE="Repository atau services.gradle.org tidak merespons (sudah dicoba ulang 4x untuk tahap SDK/resolve)."; FIX="Jalankan ulang workflow. Jika berulang, cek status repository."
-          elif m 'Could not resolve all (files|dependencies)|Could not find [A-Za-z0-9_.-]+:|Could not resolve [A-Za-z0-9_.-]+:|Plugin .* was not found'; then CAT="Dependency/plugin gagal di-resolve"; CAUSE="Dependency atau plugin tidak ditemukan di repository yang dikonfigurasi."; FIX="Periksa nama, versi, dan repositories (pluginManagement & dependencyResolutionManagement)."
+          elif m 'Could not resolve all (files|dependencies)|Could not find [A-Za-z0-9_.-]+:|Could not resolve [A-Za-z0-9_.-]+:|Plugin .* was not found|was not found in any of the following sources|Cannot resolve external dependency'; then CAT="Dependency/plugin gagal di-resolve"; CAUSE="Plugin/dependency tidak ada di repository yang dikonfigurasi (google/mavenCentral/gradlePluginPortal), atau versinya tidak ada."; FIX="Cek repositories di settings.gradle (pluginManagement & dependencyResolutionManagement) dan build.gradle; pastikan ada google() + mavenCentral() + gradlePluginPortal(); lihat project-config.txt di diagnostics."
           elif m 'Manifest merger failed|AndroidManifest\.xml:[0-9]+:[0-9]+.*[Ee]rror|Execution failed for task .*[Pp]rocess.*Manifest'; then CAT="Error manifest"; CAUSE="Konflik atau kesalahan di AndroidManifest.xml (atribut hilang, exported, tools:replace, dll)."; FIX="Baca baris 'Manifest merger failed' dan perbaiki atribut yang disebut."
           elif m 'AAPT2?|Android resource linking failed|resource .* not found|Execution failed for task .*(process|merge).*Resources'; then CAT="Error resource linking"; CAUSE="Resource (layout/drawable/style/string) hilang atau salah referensi.";  FIX="Cari baris 'error: resource ... not found' di build.log dan lengkapi resource-nya."
           elif m '^e: .*\.kt|Execution failed for task .*[Cc]ompile.*Kotlin|Kotlin: '; then CAT="Error kompilasi Kotlin"; CAUSE="Kesalahan di source Kotlin atau versi Kotlin tidak cocok."; FIX="Perbaiki baris 'e: file.kt:...' pertama. Workflow tidak mengubah source dan tidak mengulang error kompilasi."
