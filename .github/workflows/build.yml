@@ -82,6 +82,7 @@ jobs:
       - name: "📥 Unduh project"
         run: |
           {
+            set -E; trap 'echo "ERROR: langkah gagal (kode $?) pada perintah: $BASH_COMMAND"' ERR
             cd "$RUNNER_TEMP/w"
             gh release download "job-$JOB_ID" --repo "$GITHUB_REPOSITORY" --pattern project.zip --dir .
             ls -lh project.zip
@@ -90,6 +91,7 @@ jobs:
       - name: "📦 Ekstrak ZIP"
         run: |
           {
+            set -E; trap 'echo "ERROR: langkah gagal (kode $?) pada perintah: $BASH_COMMAND"' ERR
             cd "$RUNNER_TEMP/w"
             mkdir -p src
             unzip -q -o project.zip -d src || [ $? -eq 1 ]
@@ -129,9 +131,10 @@ jobs:
       - name: "🧰 Siapkan project (aset, signing, minSdk, Gradle)"
         run: |
           {
+            set -E; trap 'echo "ERROR: langkah gagal (kode $?) pada perintah: $BASH_COMMAND"' ERR
             cd "$PROJECT_DIR"
             # aset yang dideklarasi di pubspec tetapi tidak ada -> dibuat kosong supaya build tidak gagal
-            awk '/^flutter:/{f=1;next} f&&/^[^ #]/{f=0} f' pubspec.yaml | grep -E '^[[:space:]]+-[[:space:]]+[^ ]' | sed -E 's/^[[:space:]]+-[[:space:]]+//; s/[[:space:]]+#.*//' | tr -d "\"'" | while read -r A; do
+            awk '/^flutter:/{f=1;next} f&&/^[^ #-]/{f=0} f' pubspec.yaml | { grep -E '^[[:space:]]*-[[:space:]]+[^ ]' || true; } | sed -E 's/^[[:space:]]*-[[:space:]]+//; s/^(asset|path):[[:space:]]*//; s/[[:space:]]+#.*//' | tr -d "\"'\r" | { grep -vE '^(family|weight|style|fonts|flutter|asset|path|transformers|args):' || true; } | while read -r A; do
               case "$A" in
                 */) [ -d "$A" ] || { mkdir -p "$A"; touch "$A/.gitkeep"; echo "WARN: folder aset $A tidak ada, dibuat kosong"; } ;;
                 *.*) [ -e "$A" ] || { mkdir -p "$(dirname "$A")"; touch "$A"; echo "WARN: aset $A tidak ada di ZIP, dibuat kosong"; } ;;
@@ -180,7 +183,6 @@ jobs:
               echo 'org.gradle.configureondemand=true'
               echo 'org.gradle.vfs.watch=false'
               echo 'kotlin.compiler.execution.strategy=in-process'
-              echo 'android.enableJetifier=false'
             } >> ~/.gradle/gradle.properties
             echo 'allprojects { tasks.configureEach { t -> if (t.name.startsWith("lintVital") || t.name.startsWith("lintAnalyze") || t.name.startsWith("lintReport")) { t.enabled = false } } }' > ~/.gradle/init.d/skiplint.gradle
           } 2>&1 | tee -a "$LOG"
@@ -286,6 +288,7 @@ jobs:
       - name: "📤 Upload hasil"
         run: |
           {
+            set -E; trap 'echo "ERROR: langkah gagal (kode $?) pada perintah: $BASH_COMMAND"' ERR
             cd "$PROJECT_DIR"
             if [ "$TARGET" = "web" ]; then
               [ -f build/web/_redirects ] || echo '/* /index.html 200' > build/web/_redirects
