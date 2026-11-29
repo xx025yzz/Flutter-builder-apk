@@ -33,5 +33,6 @@ jobs:
           mkdir out && cp telegram-bot-api/build/telegram-bot-api out/
           tar -C out -czf telegram-bot-api-linux-x86_64.tar.gz telegram-bot-api
           gh release create "botapi-${{ github.run_number }}" telegram-bot-api-linux-x86_64.tar.gz \
+            --repo "${{ github.repository }}" \
             --title "telegram-bot-api linux x86_64 #${{ github.run_number }}" \
             --notes "Build resmi dari tdlib/telegram-bot-api"
