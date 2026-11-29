@@ -1,0 +1,37 @@
+# Membangun biner resmi telegram-bot-api (Linux x86_64) dari source tdlib/telegram-bot-api.
+# Cara pakai: salin file ini ke  .github/workflows/  di repo GitHub PUBLIC milik kamu
+# (boleh repo baru, biner tidak berisi rahasia), lalu Actions -> "Build telegram-bot-api" -> Run workflow.
+# Hasilnya ada di Releases; salin link .tar.gz-nya ke  localApi.binaryUrl  di setting.js.
+# CATATAN: workflow ini belum diuji dijalankan; kalau gagal, kirim log error-nya.
+name: Build telegram-bot-api
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make git zlib1g-dev libssl-dev gperf cmake g++
+      - name: Clone source resmi
+        run: git clone --recursive https://github.com/tdlib/telegram-bot-api.git
+      - name: Build
+        run: |
+          cd telegram-bot-api
+          mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DOPENSSL_USE_STATIC_LIBS=TRUE \
+                -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" ..
+          cmake --build . --target telegram-bot-api -j"$(nproc)"
+          strip telegram-bot-api
+          ldd telegram-bot-api || true
+      - name: Paket & Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out && cp telegram-bot-api/build/telegram-bot-api out/
+          tar -C out -czf telegram-bot-api-linux-x86_64.tar.gz telegram-bot-api
+          gh release create "botapi-${{ github.run_number }}" telegram-bot-api-linux-x86_64.tar.gz \
+            --title "telegram-bot-api linux x86_64 #${{ github.run_number }}" \
+            --notes "Build resmi dari tdlib/telegram-bot-api"
